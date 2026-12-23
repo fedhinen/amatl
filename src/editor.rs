@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gpui::{
     AnyElement, Context, Entity, EventEmitter, Focusable, FontWeight, IntoElement, MouseButton, Render, SharedString,
-    Subscription, Window, anchored, deferred, div, prelude::*, px,
+    ScrollHandle, Subscription, Window, anchored, deferred, div, prelude::*, px,
 };
 
 use crate::model::{EnterResult, Kind, Note, now_millis};
@@ -58,6 +58,7 @@ pub enum EditorEvent {
 struct Slash {
     id: u64,
     selected: usize,
+    scroll: ScrollHandle,
 }
 
 pub struct NoteEditor {
@@ -194,8 +195,9 @@ impl NoteEditor {
                     self.slash = None;
                 } else if let Some(slash) = self.slash.as_mut().filter(|s| s.id == key.0) {
                     slash.selected = 0;
+                    slash.scroll.scroll_to_item(0);
                 } else if text == "/" {
-                    self.slash = Some(Slash { id: key.0, selected: 0 });
+                    self.slash = Some(Slash { id: key.0, selected: 0, scroll: ScrollHandle::new() });
                 }
                 self.note.blocks[idx].text = text;
                 self.changed(cx);
@@ -236,8 +238,12 @@ impl NoteEditor {
         let items = filter_items(&query);
         let Some(slash) = self.slash.as_mut() else { return false };
         match ev {
-            InputEvent::Up if !items.is_empty() => slash.selected = (slash.selected + items.len() - 1) % items.len(),
-            InputEvent::Down if !items.is_empty() => slash.selected = (slash.selected + 1) % items.len(),
+            InputEvent::Up | InputEvent::Down if !items.is_empty() => {
+                let step = if ev == InputEvent::Up { items.len() - 1 } else { 1 };
+                slash.selected = (slash.selected + step) % items.len();
+                // Child 0 is the "Bloques" header.
+                slash.scroll.scroll_to_item(slash.selected + 1);
+            }
             InputEvent::Escape => self.slash = None,
             InputEvent::Enter if !items.is_empty() => {
                 let item = items[slash.selected.min(items.len() - 1)];
@@ -472,6 +478,7 @@ impl NoteEditor {
             .w(px(260.))
             .max_h(px(320.))
             .overflow_y_scroll()
+            .when_some(self.slash.as_ref(), |d, s| d.track_scroll(&s.scroll))
             .p(px(5.))
             .bg(theme::surface())
             .border_1()
@@ -565,11 +572,20 @@ impl NoteEditor {
         };
         div()
             .group(group.clone())
+            .flex_1()
+            .min_w_0()
             .py(px(6.))
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(grid)
+            .child(
+                div()
+                    .id(("table-scroll", id))
+                    .flex()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(grid.flex_none()),
+            )
             .child(
                 div()
                     .flex()
@@ -613,6 +629,7 @@ impl Render for NoteEditor {
             .id("editor-scroll")
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .child(
                 div()
                     .max_w(px(760.))

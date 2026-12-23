@@ -523,9 +523,11 @@ impl Element for TextElement {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let id = window.request_measured_layout(style, move |known, available, window, _cx| {
+            // Min-content is 0 so wrapping text never forces its ancestors wider than the column.
             let width = known.width.or(match available.width {
                 AvailableSpace::Definite(w) => Some(w),
-                _ => None,
+                AvailableSpace::MinContent => Some(px(0.)),
+                AvailableSpace::MaxContent => None,
             });
             let lines = window.text_system().shape_text(text.clone(), font_size, &runs, width, None).unwrap_or_default();
             let height = lines.iter().map(|l| l.size(line_height).height).sum::<Pixels>().max(line_height);

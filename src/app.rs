@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::editor::{EditorEvent, NoteEditor};
-use crate::model::Note;
+use crate::model::{Note, incoming};
 use crate::{storage, theme};
 
 actions!(amatl, [NewNote]);
@@ -42,11 +42,15 @@ impl AppView {
         }
         let Some(note) = self.notes.iter().find(|n| n.id == id).cloned() else { return };
         let editor = cx.new(|_| NoteEditor::new(note));
-        let sub = cx.subscribe_in(&editor, window, |this, editor, EditorEvent::Changed, _, cx| {
-            let note = editor.read(cx).note.clone();
-            this.save(note, cx);
+        let sub = cx.subscribe_in(&editor, window, |this, editor, ev, window, cx| match ev {
+            EditorEvent::Changed => {
+                let note = editor.read(cx).note.clone();
+                this.save(note, cx);
+            }
+            EditorEvent::Open(id) => this.select(id, window, cx),
         });
         self.editor = Some((editor, sub));
+        self.refresh_links(cx);
         cx.notify();
     }
 
@@ -58,7 +62,23 @@ impl AppView {
             None => self.notes.insert(0, note),
         }
         self.notes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        self.refresh_links(cx);
         cx.notify();
+    }
+
+    /// Give the editor the other notes' titles (for "@") and the relations pointing at its note.
+    // shortcut: rescans every note on each save; index relations if there are thousands of notes.
+    fn refresh_links(&self, cx: &mut Context<Self>) {
+        let Some((editor, _)) = &self.editor else { return };
+        let id = editor.read(cx).note.id.clone();
+        let name = |t: &str| SharedString::from(if t.trim().is_empty() { "Sin título".to_string() } else { t.to_string() });
+        let titles = self.notes.iter().filter(|n| n.id != id).map(|n| (n.id.clone(), name(&n.title))).collect();
+        let inc = incoming(&self.notes, &id).into_iter().map(|(src, t, c)| (src, name(&t), c.into())).collect();
+        editor.update(cx, |e, cx| {
+            e.titles = titles;
+            e.incoming = inc;
+            cx.notify();
+        });
     }
 
     fn new_note(&mut self, _: &NewNote, window: &mut Window, cx: &mut Context<Self>) {
@@ -78,6 +98,7 @@ impl AppView {
             return cx.notify();
         }
         self.notes.retain(|n| n.id != id);
+        self.refresh_links(cx);
         if self.selected_id(cx).as_deref() == Some(&id) {
             self.editor = None;
             if let Some(first) = self.notes.first().map(|n| n.id.clone()) {

@@ -14,6 +14,8 @@ pub enum Kind {
     Quote,
     Divider,
     Table { rows: Vec<Vec<String>> },
+    /// Directional link to note `target`; the block's text is the caption.
+    Relation { target: String },
 }
 
 impl Kind {
@@ -60,6 +62,20 @@ pub struct Note {
 
 pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Relations pointing at note `id` from other notes: (source id, source title, caption).
+pub fn incoming(notes: &[Note], id: &str) -> Vec<(String, String, String)> {
+    notes
+        .iter()
+        .filter(|n| n.id != id)
+        .flat_map(|n| {
+            n.blocks.iter().filter_map(move |b| match &b.kind {
+                Kind::Relation { target } if target == id => Some((n.id.clone(), n.title.clone(), b.text.clone())),
+                _ => None,
+            })
+        })
+        .collect()
 }
 
 /// Markdown shortcut typed at the start of a paragraph: (kind, prefix length in bytes).
@@ -463,8 +479,22 @@ mod tests {
             (Kind::Quote, "q", 0),
             (Kind::Divider, "", 0),
             (Kind::Table { rows: vec![vec!["a".into(), "ñ".into()]] }, "", 0),
+            (Kind::Relation { target: "abc".into() }, "depende de", 0),
         ]);
         let json = serde_json::to_string(&n).unwrap();
         assert_eq!(serde_json::from_str::<Note>(&json).unwrap(), n);
+    }
+
+    #[test]
+    fn incoming_lists_relations_from_other_notes() {
+        let rel = |t: &str| Kind::Relation { target: t.into() };
+        let mut a = note(&[(rel("b"), "usa", 0), (Kind::Text, "x", 0), (rel("c"), "no", 0), (rel("b"), "cita", 0)]);
+        a.id = "a".into();
+        a.title = "A".into();
+        let mut b = note(&[(rel("b"), "yo mismo", 0)]);
+        b.id = "b".into();
+        let got = incoming(&[a, b], "b");
+        let s = |x: &str| x.to_string();
+        assert_eq!(got, [(s("a"), s("A"), s("usa")), (s("a"), s("A"), s("cita"))]);
     }
 }

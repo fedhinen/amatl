@@ -87,10 +87,14 @@ impl Render for DragGhost {
 
 pub enum EditorEvent {
     Changed,
+    /// Navigate to the note with this id.
+    Open(String),
 }
 
+/// The "/" block menu, or with `mention` the "@" note picker.
 struct Slash {
     id: u64,
+    mention: bool,
     selected: usize,
     scroll: ScrollHandle,
 }
@@ -106,6 +110,9 @@ pub struct NoteEditor {
     /// Field being typed in (set by text edits just before `changed`), and the last one with its time.
     typing: Option<Key>,
     last_typing: Option<(Key, u64)>,
+    /// Set by AppView: (id, title) of every other note, and relations pointing here (source id, title, caption).
+    pub titles: Vec<(String, SharedString)>,
+    pub incoming: Vec<(String, SharedString, SharedString)>,
 }
 
 impl EventEmitter<EditorEvent> for NoteEditor {}
@@ -121,6 +128,8 @@ impl NoteEditor {
             redo: vec![],
             typing: None,
             last_typing: None,
+            titles: vec![],
+            incoming: vec![],
         }
     }
 
@@ -298,13 +307,18 @@ impl NoteEditor {
         match ev {
             InputEvent::Changed => {
                 let text = input.read(cx).text().to_string();
-                if !text.starts_with('/') {
-                    self.slash = None;
-                } else if let Some(slash) = self.slash.as_mut().filter(|s| s.id == key.0) {
+                let mention = match text.chars().next() {
+                    Some('/') => Some(false),
+                    Some('@') => Some(true),
+                    _ => None,
+                };
+                if let Some(slash) = self.slash.as_mut().filter(|s| s.id == key.0 && Some(s.mention) == mention) {
                     slash.selected = 0;
                     slash.scroll.scroll_to_item(0);
-                } else if text == "/" {
-                    self.slash = Some(Slash { id: key.0, selected: 0, scroll: ScrollHandle::new() });
+                } else if let (Some(mention), 1) = (mention, text.len()) {
+                    self.slash = Some(Slash { id: key.0, mention, selected: 0, scroll: ScrollHandle::new() });
+                } else if mention.is_none() {
+                    self.slash = None;
                 }
                 if self.note.blocks[idx].kind == Kind::Text
                     && let Some((kind, len)) = markdown_prefix(&text)
@@ -359,8 +373,8 @@ impl NoteEditor {
 
     /// Keys while the slash menu is open. Returns true when the key was consumed.
     fn on_slash_key(&mut self, idx: usize, ev: InputEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let query = self.note.blocks[idx].text.get(1..).unwrap_or("").to_string();
-        let items = filter_items(&query);
+        let Some(mention) = self.slash.as_ref().map(|s| s.mention) else { return false };
+        let items = self.menu_items(mention, self.note.blocks[idx].text.get(1..).unwrap_or(""));
         let Some(slash) = self.slash.as_mut() else { return false };
         match ev {
             InputEvent::Up | InputEvent::Down if !items.is_empty() => {
@@ -371,9 +385,9 @@ impl NoteEditor {
             }
             InputEvent::Escape => self.slash = None,
             InputEvent::Enter if !items.is_empty() => {
-                let item = items[slash.selected.min(items.len() - 1)];
+                let kind = items[slash.selected.min(items.len() - 1)].2.clone();
                 let len = self.note.blocks[idx].text.len();
-                self.apply_kind(idx, item_kind(item), len, window, cx);
+                self.apply_kind(idx, kind, len, window, cx);
             }
             InputEvent::Changed => return false,
             _ => {
@@ -383,6 +397,19 @@ impl NoteEditor {
         }
         cx.notify();
         true
+    }
+
+    /// Menu entries (label, icon, kind): block kinds for "/", other notes by title for "@".
+    fn menu_items(&self, mention: bool, query: &str) -> Vec<(SharedString, SharedString, Kind)> {
+        if !mention {
+            return filter_items(query).into_iter().map(|i| (ITEMS[i].0.into(), ITEMS[i].2.into(), item_kind(i))).collect();
+        }
+        let q = query.to_lowercase();
+        self.titles
+            .iter()
+            .filter(|(_, t)| t.to_lowercase().contains(&q))
+            .map(|(id, t)| (t.clone(), "→".into(), Kind::Relation { target: id.clone() }))
+            .collect()
     }
 
     /// Convert block `idx` into `kind`, dropping its first `strip` bytes ("/query" or a markdown prefix).
@@ -560,6 +587,7 @@ impl NoteEditor {
             Kind::Todo { .. } => (14., 24., FontWeight::NORMAL, 1., "Tarea".into(), true),
             Kind::Toggle { .. } => (14., 24., FontWeight::NORMAL, 1., "Desplegable".into(), true),
             Kind::Quote => (14., 24., FontWeight::NORMAL, 1., "Cita".into(), false),
+            Kind::Relation { .. } => (14., 24., FontWeight::NORMAL, 1., "Describe la relación".into(), true),
             _ => (14., 24., FontWeight::NORMAL, 1., "Escribe '/' para ver los bloques".into(), false),
         };
         input.update(cx, |i, _| {
@@ -643,6 +671,31 @@ impl NoteEditor {
                     .child(div().h(px(lh)).flex().items_center().text_size(px(16.)).child("💡"))
                     .child(text),
             ),
+            Kind::Relation { target } => {
+                let title = self.titles.iter().find(|(i, _)| i == target).map(|(_, t)| t.clone());
+                let target = target.clone();
+                let chip = div()
+                    .id(("relation", id))
+                    .flex_none()
+                    .h(px(lh))
+                    .mr(px(8.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(theme::tile_neutral())
+                    .text_size(px(13.))
+                    .map(|d| match title {
+                        Some(t) => d
+                            .cursor_pointer()
+                            .text_color(theme::accent())
+                            .hover(|s| s.bg(theme::hover()))
+                            .child(format!("→ {t}"))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Open(target.clone())))),
+                        None => d.text_color(theme::tertiary()).child("→ Nota eliminada"),
+                    });
+                row.child(chip).child(text)
+            }
             Kind::Quote => row.child(div().w_full().my(px(quote_my)).pl(px(12.)).border_l(px(3.)).border_color(theme::ink()).child(text)),
             _ => row.child(text),
         };
@@ -655,8 +708,8 @@ impl NoteEditor {
     }
 
     fn render_slash_menu(&self, idx: usize, indent: u8, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.note.blocks[idx].text.get(1..).unwrap_or("");
-        let items = filter_items(query);
+        let mention = self.slash.as_ref().is_some_and(|s| s.mention);
+        let items = self.menu_items(mention, self.note.blocks[idx].text.get(1..).unwrap_or(""));
         let selected = self.slash.as_ref().map_or(0, |s| s.selected.min(items.len().saturating_sub(1)));
         let menu = div()
             .id("slash-menu")
@@ -675,12 +728,11 @@ impl NoteEditor {
             .shadow_lg()
             .text_size(px(13.))
             .text_color(theme::ink())
-            .child(div().px(px(8.)).py(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::tertiary()).child("Bloques"))
+            .child(div().px(px(8.)).py(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::tertiary()).child(if mention { "Notas" } else { "Bloques" }))
             .when(items.is_empty(), |d| d.child(div().px(px(8.)).py(px(6.)).text_color(theme::secondary()).child("Sin resultados")))
-            .children(items.into_iter().enumerate().map(|(pos, item)| {
-                let (label, _, icon) = ITEMS[item];
+            .children(items.into_iter().enumerate().map(|(pos, (label, icon, kind))| {
                 div()
-                    .id(("slash-item", item))
+                    .id(("slash-item", pos))
                     .h(px(32.))
                     .px(px(6.))
                     .flex()
@@ -710,7 +762,7 @@ impl NoteEditor {
                             && let Some(i) = this.note.index_of(slash.id)
                         {
                             let len = this.note.blocks[i].text.len();
-                            this.apply_kind(i, item_kind(item), len, window, cx);
+                            this.apply_kind(i, kind.clone(), len, window, cx);
                         }
                     }))
             }));
@@ -802,6 +854,37 @@ impl NoteEditor {
     }
 }
 
+impl NoteEditor {
+    /// "Relaciones entrantes": relations other notes point at this one, each opening its source.
+    fn render_incoming(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .mt(px(24.))
+            .pt(px(12.))
+            .border_t_1()
+            .border_color(theme::hairline())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().pb(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::tertiary()).child("Relaciones entrantes"))
+            .children(self.incoming.iter().enumerate().map(|(n, (src, title, caption))| {
+                let src = src.clone();
+                div()
+                    .id(("incoming", n))
+                    .px(px(6.))
+                    .py(px(3.))
+                    .flex()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::hover()))
+                    .text_size(px(13.))
+                    .child(div().flex_none().text_color(theme::accent()).child(format!("← {title}")))
+                    .when(!caption.is_empty(), |d| d.child(div().min_w_0().text_color(theme::secondary()).child(format!("— {caption}"))))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Open(src.clone()))))
+            }))
+    }
+}
+
 /// Text of an input key in `note`: the title, a block's text or a table cell ("" if gone).
 fn text_of(note: &Note, key: Key) -> String {
     if key == TITLE {
@@ -886,6 +969,7 @@ impl Render for NoteEditor {
                             .child(title),
                     )
                     .children(blocks)
+                    .when(!self.incoming.is_empty(), |d| d.child(self.render_incoming(cx)))
                     .child(
                         div()
                             .id("editor-tail")
@@ -913,6 +997,16 @@ mod tests {
         assert_eq!(filter_items("h2"), vec![2]);
         assert!(filter_items("zzz").is_empty());
         assert_eq!(item_kind(4), Kind::Heading { level: 4 });
+    }
+
+    #[test]
+    fn mention_menu_filters_titles() {
+        let mut e = NoteEditor::new(Note::new());
+        e.titles = vec![("a".into(), "Proyecto Ñandú".into()), ("b".into(), "Compras".into())];
+        let got: Vec<_> = e.menu_items(true, "ñan").into_iter().map(|(_, _, k)| k).collect();
+        assert_eq!(got, [Kind::Relation { target: "a".into() }]);
+        assert_eq!(e.menu_items(true, "").len(), 2);
+        assert_eq!(e.menu_items(false, "h2")[0].2, Kind::Heading { level: 2 });
     }
 
     #[test]

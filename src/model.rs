@@ -62,6 +62,32 @@ pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// Markdown shortcut typed at the start of a paragraph: (kind, prefix length in bytes).
+pub fn markdown_prefix(text: &str) -> Option<(Kind, usize)> {
+    // Any "N. " starts a numbered list (pasted lists carry 2., 3., …).
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && text[digits..].starts_with(". ") {
+        return Some((Kind::Numbered, digits + 2));
+    }
+    const PREFIXES: [&str; 12] = ["#### ", "### ", "## ", "# ", "- [ ] ", "- [x] ", "- ", "* ", "[] ", "[ ] ", "> ", "---"];
+    let p = PREFIXES.into_iter().find(|p| text.starts_with(p))?;
+    let kind = match p {
+        "# " | "## " | "### " | "#### " => Kind::Heading { level: p.len() as u8 - 1 },
+        "- [x] " => Kind::Todo { checked: true },
+        "- " | "* " => Kind::Bullet,
+        "[] " | "[ ] " | "- [ ] " => Kind::Todo { checked: false },
+        "> " => Kind::Quote,
+        _ => Kind::Divider,
+    };
+    Some((kind, p.len()))
+}
+
+/// A pasted line's markdown kind and remaining text. "---" counts only as the whole line.
+fn markdown_line(line: &str) -> Option<(Kind, &str)> {
+    let (kind, len) = markdown_prefix(line)?;
+    (kind != Kind::Divider || line.len() == len).then(|| (kind, &line[len..]))
+}
+
 /// What the editor should do after Enter.
 pub enum EnterResult {
     /// Focus block `idx` with the cursor at the start.
@@ -191,6 +217,59 @@ impl Note {
         }
     }
 
+    /// Paste several lines at byte `offset` of block `idx`: the first joins the block, the rest
+    /// become new blocks, and the old tail follows the last line. Markdown prefixes ("# ", "- ",
+    /// "1. ", "---"…) set the kind of new blocks, and of the block itself when it is an empty
+    /// paragraph. Returns (last block, cursor).
+    pub fn paste_lines(&mut self, idx: usize, offset: usize, lines: &[String]) -> (usize, usize) {
+        let Some((first, rest)) = lines.split_first() else { return (idx, offset) };
+        let tail = self.blocks[idx].text.split_off(offset);
+        let (cont, indent) = (self.blocks[idx].kind.continued(), self.blocks[idx].indent);
+        let b = &mut self.blocks[idx];
+        match markdown_line(first) {
+            Some((kind, text)) if b.kind == Kind::Text && b.text.is_empty() && tail.is_empty() => {
+                b.kind = kind;
+                b.text = text.to_string();
+            }
+            _ => b.text.push_str(first),
+        }
+        for (n, line) in rest.iter().enumerate() {
+            let (kind, text) = markdown_line(line).unwrap_or((cont.clone(), line));
+            let new = self.block(kind, text.to_string(), indent);
+            self.blocks.insert(idx + 1 + n, new);
+        }
+        let mut last = idx + rest.len();
+        // A divider can't hold the cursor or the tail: continue in a paragraph after it.
+        if self.blocks[last].kind == Kind::Divider {
+            let new = self.block(Kind::Text, String::new(), indent);
+            last += 1;
+            self.blocks.insert(last, new);
+        }
+        let cursor = self.blocks[last].text.len();
+        self.blocks[last].text.push_str(&tail);
+        (last, cursor)
+    }
+
+    /// Move block `id` with its nested children before block `before` (or to the end), taking the
+    /// target's indent. No-op when the target is the block itself or one of its children.
+    pub fn move_block(&mut self, id: u64, before: Option<u64>) {
+        let Some(from) = self.index_of(id) else { return };
+        let end = self.subtree_end(from);
+        if before.is_some_and(|b| self.blocks[from..end].iter().any(|x| x.id == b)) {
+            return;
+        }
+        let moved: Vec<Block> = self.blocks.drain(from..end).collect();
+        let (at, indent) = match before.and_then(|b| self.index_of(b)) {
+            Some(i) => (i, self.blocks[i].indent),
+            None => (self.blocks.len(), 0),
+        };
+        let base = moved[0].indent;
+        self.blocks.splice(at..at, moved.into_iter().map(|mut b| {
+            b.indent = b.indent - base + indent;
+            b
+        }));
+    }
+
     /// Tab / Shift-Tab: moves the block and its nested children together.
     pub fn indent(&mut self, idx: usize, deeper: bool) {
         let end = self.subtree_end(idx);
@@ -311,6 +390,63 @@ mod tests {
         assert_eq!(n.blocks[1].indent, 1);
         n.indent(0, true); // first block can't indent
         assert_eq!(n.blocks[0].indent, 0);
+    }
+
+    #[test]
+    fn markdown_prefixes() {
+        assert_eq!(markdown_prefix("## x"), Some((Kind::Heading { level: 2 }, 3)));
+        assert_eq!(markdown_prefix("#### "), Some((Kind::Heading { level: 4 }, 5)));
+        assert_eq!(markdown_prefix("- "), Some((Kind::Bullet, 2)));
+        assert_eq!(markdown_prefix("[ ] "), Some((Kind::Todo { checked: false }, 4)));
+        assert_eq!(markdown_prefix("---"), Some((Kind::Divider, 3)));
+        assert_eq!(markdown_prefix("#x"), None);
+        assert_eq!(markdown_prefix("12. x"), Some((Kind::Numbered, 4)));
+        assert_eq!(markdown_prefix("- [ ] x"), Some((Kind::Todo { checked: false }, 6)));
+        assert_eq!(markdown_prefix("2.x"), None);
+    }
+
+    #[test]
+    fn paste_lines_splits_into_blocks() {
+        let mut n = note(&[(Kind::Bullet, "abXY", 1), (Kind::Text, "z", 0)]);
+        let lines: Vec<String> = ["1", "2", "3"].map(String::from).into();
+        assert_eq!(n.paste_lines(0, 2, &lines), (2, 1));
+        let texts: Vec<_> = n.blocks.iter().map(|b| (b.text.as_str(), b.indent)).collect();
+        assert_eq!(texts, [("ab1", 1), ("2", 1), ("3XY", 1), ("z", 0)]);
+        assert_eq!(n.blocks[2].kind, Kind::Bullet);
+    }
+
+    #[test]
+    fn paste_markdown_lines_become_blocks() {
+        let mut n = note(&[(Kind::Text, "", 0)]);
+        let lines: Vec<String> = ["# h", "- a", "- [x] t", "2. n", "plain", "---"].map(String::from).into();
+        assert_eq!(n.paste_lines(0, 0, &lines), (6, 0));
+        let got: Vec<_> = n.blocks.iter().map(|b| (b.kind.clone(), b.text.as_str())).collect();
+        assert_eq!(got, [
+            (Kind::Heading { level: 1 }, "h"),
+            (Kind::Bullet, "a"),
+            (Kind::Todo { checked: true }, "t"),
+            (Kind::Numbered, "n"),
+            (Kind::Text, "plain"),
+            (Kind::Divider, ""),
+            (Kind::Text, ""),
+        ]);
+        // Into a non-empty block the first line stays literal; "---x" isn't a divider.
+        let mut n = note(&[(Kind::Text, "ab", 0)]);
+        n.paste_lines(0, 2, &["# x".into(), "---x".into()]);
+        assert_eq!((n.blocks[0].text.as_str(), &n.blocks[1].kind, n.blocks[1].text.as_str()), ("ab# x", &Kind::Text, "---x"));
+    }
+
+    #[test]
+    fn move_block_carries_subtree_and_reindents() {
+        let mut n = note(&[(Kind::Text, "a", 0), (Kind::Toggle { open: true }, "t", 1), (Kind::Text, "c", 2), (Kind::Text, "d", 0)]);
+        let (t, c, a, d) = (n.blocks[1].id, n.blocks[2].id, n.blocks[0].id, n.blocks[3].id);
+        n.move_block(t, Some(c)); // into itself: no-op
+        assert_eq!(n.blocks[1].id, t);
+        n.move_block(t, None);
+        let order: Vec<_> = n.blocks.iter().map(|b| (b.id, b.indent)).collect();
+        assert_eq!(order, [(a, 0), (d, 0), (t, 0), (c, 1)]);
+        n.move_block(d, Some(a));
+        assert_eq!(n.blocks[0].id, d);
     }
 
     #[test]

@@ -17,7 +17,8 @@ actions!(
     text_input,
     [
         Backspace, Delete, Left, Right, Up, Down, SelectLeft, SelectRight, SelectAll, Home, End,
-        ShowCharacterPalette, Paste, Cut, Copy, Enter, Tab, ShiftTab, Escape,
+        ShowCharacterPalette, Paste, Cut, Copy, Enter, Tab, ShiftTab, Escape, WordLeft, WordRight,
+        SelectWordLeft, SelectWordRight, SelectUp, SelectDown, DeleteWordLeft,
     ]
 );
 
@@ -25,6 +26,7 @@ pub fn bind_keys(cx: &mut App) {
     let c = Some("TextInput");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
+        KeyBinding::new("alt-backspace", DeleteWordLeft, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
@@ -32,6 +34,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", Down, c),
         KeyBinding::new("shift-left", SelectLeft, c),
         KeyBinding::new("shift-right", SelectRight, c),
+        KeyBinding::new("shift-up", SelectUp, c),
+        KeyBinding::new("shift-down", SelectDown, c),
+        KeyBinding::new("alt-left", WordLeft, c),
+        KeyBinding::new("alt-right", WordRight, c),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, c),
+        KeyBinding::new("alt-shift-right", SelectWordRight, c),
         KeyBinding::new("cmd-a", SelectAll, c),
         KeyBinding::new("cmd-v", Paste, c),
         KeyBinding::new("cmd-c", Copy, c),
@@ -49,7 +57,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 /// Keys the editor handles; Up/Down are emitted only on the first/last visual line.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     Changed,
     Enter,
@@ -59,6 +67,18 @@ pub enum InputEvent {
     Tab,
     ShiftTab,
     Escape,
+    /// Paste (selection already deleted), split into lines; the editor turns them into blocks.
+    Paste(Vec<String>),
+}
+
+/// Start of the word before `off` (⌥←).
+fn word_start(s: &str, off: usize) -> usize {
+    s[..off].unicode_word_indices().last().map_or(0, |(i, _)| i)
+}
+
+/// End of the word after `off` (⌥→).
+fn word_end(s: &str, off: usize) -> usize {
+    s[off..].unicode_word_indices().next().map_or(s.len(), |(i, w)| off + i + w.len())
 }
 
 pub struct TextInput {
@@ -102,7 +122,11 @@ impl TextInput {
     /// Replace the content programmatically (no `Changed` event) and place the cursor.
     pub fn set_text(&mut self, text: String, cursor: usize, cx: &mut Context<Self>) {
         self.content = text.into();
-        let cursor = cursor.min(self.content.len());
+        let mut cursor = cursor.min(self.content.len());
+        // Undo can hand back a cursor from different text: keep it on a char boundary.
+        while !self.content.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
         self.selected_range = cursor..cursor;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -158,6 +182,43 @@ impl TextInput {
         }
     }
 
+    fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_start(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(word_end(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_start(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_to(word_end(&self.content, self.cursor_offset()), window, cx);
+    }
+
+    /// Shift+↑: extend one visual line up, or to the start from the first line.
+    fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        let lh = self.last_line_height;
+        let ix = match self.cursor_position() {
+            Some(p) if p.y >= lh / 2. => self.index_for_local(point(p.x, p.y - lh)),
+            _ => 0,
+        };
+        self.select_to(ix, window, cx);
+    }
+
+    /// Shift+↓: extend one visual line down, or to the end from the last line.
+    fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        let lh = self.last_line_height;
+        let rows = self.last_layout.as_ref().map_or(1, |l| l.wrap_boundaries().len() + 1);
+        let ix = match self.cursor_position() {
+            Some(p) if p.y + lh * 1.5 < lh * rows as f32 => self.index_for_local(point(p.x, p.y + lh)),
+            _ => self.content.len(),
+        };
+        self.select_to(ix, window, cx);
+    }
+
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
         self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
     }
@@ -186,6 +247,18 @@ impl TextInput {
                 return;
             }
             self.select_to(self.previous_boundary(self.cursor_offset()), window, cx)
+        }
+        self.replace_text_in_range(None, "", window, cx)
+    }
+
+    /// ⌥⌫: delete back to the start of the word (or the selection).
+    fn delete_word_left(&mut self, _: &DeleteWordLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_range.is_empty() {
+            if self.cursor_offset() == 0 {
+                cx.emit(InputEvent::BackspaceAtStart);
+                return;
+            }
+            self.select_to(word_start(&self.content, self.cursor_offset()), window, cx)
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -227,8 +300,9 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            // shortcut: multi-line paste is flattened into one block; split into blocks if users ask.
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            // Always via the editor, so even a single pasted markdown line can become a block.
+            self.replace_text_in_range(None, "", window, cx);
+            cx.emit(InputEvent::Paste(text.lines().map(str::to_string).collect()));
         }
     }
 
@@ -624,12 +698,19 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
+            .on_action(cx.listener(Self::delete_word_left))
             .on_action(cx.listener(Self::left))
             .on_action(cx.listener(Self::right))
             .on_action(cx.listener(Self::up))
             .on_action(cx.listener(Self::down))
             .on_action(cx.listener(Self::select_left))
             .on_action(cx.listener(Self::select_right))
+            .on_action(cx.listener(Self::select_up))
+            .on_action(cx.listener(Self::select_down))
+            .on_action(cx.listener(Self::word_left))
+            .on_action(cx.listener(Self::word_right))
+            .on_action(cx.listener(Self::select_word_left))
+            .on_action(cx.listener(Self::select_word_right))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -652,5 +733,23 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_jumps() {
+        let s = "hola, señor mundo";
+        assert_eq!(word_start(s, s.len()), 13);
+        assert_eq!(word_start(s, 13), 6);
+        assert_eq!(word_start(s, 8), 6); // mid-word: start of the same word
+        assert_eq!(word_start(s, 0), 0);
+        assert_eq!(word_end(s, 0), 4);
+        assert_eq!(word_end(s, 4), 12); // skips ", "
+        assert_eq!(word_end(s, 13), s.len());
+        assert_eq!(word_end(s, s.len()), s.len());
     }
 }

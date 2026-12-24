@@ -13,7 +13,12 @@ actions!(amatl, [Quit]);
 fn main() {
     application().run(|cx: &mut App| {
         text_input::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new("cmd-n", app::NewNote, None), KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-n", app::NewNote, None),
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-z", editor::Undo, None),
+            KeyBinding::new("cmd-shift-z", editor::Redo, None),
+        ]);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);

@@ -1,9 +1,9 @@
 //! Multi-line (wrapping) plain-text input. Adapted from gpui's `examples/input.rs`,
 //! with `shape_text`/`WrappedLine` instead of `shape_line` so long blocks wrap.
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    App, AvailableSpace, Bounds, Hitbox, HitboxBehavior, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, KeyBinding, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, SharedString, Size,
     Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill, point,
@@ -11,7 +11,7 @@ use gpui::{
 };
 use unicode_segmentation::*;
 
-use crate::theme;
+use crate::{model, theme};
 
 actions!(
     text_input,
@@ -69,6 +69,78 @@ pub enum InputEvent {
     Escape,
     /// Paste (selection already deleted), split into lines; the editor turns them into blocks.
     Paste(Vec<String>),
+    /// ⌘+click on an inline link to this note id.
+    Open(String),
+}
+
+/// An inline link: its `[[#id]]` token in the content, its title label in the display text, and its
+/// "(caption)" in display coordinates (plain text, only painted differently).
+#[derive(Debug, PartialEq)]
+struct Link {
+    content: Range<usize>,
+    shown: Range<usize>,
+    caption: Option<Range<usize>>,
+    id: String,
+    found: bool,
+}
+
+/// Display text for `content` (each `[[#id]]` shown as its note's title) and where every link went.
+fn layout_links(content: &str, titles: &[(String, SharedString)]) -> (String, Vec<Link>) {
+    let mut text = String::new();
+    let mut out = vec![];
+    let mut last = 0;
+    for l in model::links(content) {
+        text.push_str(&content[last..l.token.start]);
+        let title = titles.iter().find(|(i, _)| i == l.id).map(|(_, t)| t.as_ref());
+        let start = text.len();
+        text.push_str(title.unwrap_or("Nota eliminada"));
+        // The caption follows the token, so it shifts by the same amount as the token's end.
+        let shift = |ix: usize| ix - l.token.end + text.len();
+        let caption = l.caption.map(|c| shift(c.start)..shift(c.end));
+        out.push(Link { content: l.token.clone(), shown: start..text.len(), caption, id: l.id.to_string(), found: title.is_some() });
+        last = l.token.end;
+    }
+    text.push_str(&content[last..]);
+    (text, out)
+}
+
+/// Content offset → display offset (an offset inside a token maps to its label's end).
+fn to_display(links: &[Link], ix: usize) -> usize {
+    let mut delta = 0isize;
+    for l in links {
+        if ix <= l.content.start {
+            break;
+        }
+        if ix < l.content.end {
+            return l.shown.end;
+        }
+        delta = l.shown.end as isize - l.content.end as isize;
+    }
+    (ix as isize + delta) as usize
+}
+
+/// Display offset → content offset (inside a label: the nearer edge of its token).
+fn from_display(links: &[Link], d: usize) -> usize {
+    let mut delta = 0isize;
+    for l in links {
+        if d <= l.shown.start {
+            break;
+        }
+        if d < l.shown.end {
+            return if d - l.shown.start < l.shown.end - d { l.content.start } else { l.content.end };
+        }
+        delta = l.content.end as isize - l.shown.end as isize;
+    }
+    (d as isize + delta) as usize
+}
+
+/// Move a content offset that fell inside a token to its end (`forward`) or start.
+fn snap(links: &[Link], ix: usize, forward: bool) -> usize {
+    match links.iter().find(|l| l.content.start < ix && ix < l.content.end) {
+        Some(l) if forward => l.content.end,
+        Some(l) => l.content.start,
+        None => ix,
+    }
 }
 
 /// Start of the word before `off` (⌥←).
@@ -87,6 +159,8 @@ pub struct TextInput {
     pub placeholder: SharedString,
     /// Show the placeholder even when unfocused (titles, headings).
     pub always_placeholder: bool,
+    /// (id, title) of the notes inline links may point to.
+    pub titles: Rc<Vec<(String, SharedString)>>,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -105,6 +179,7 @@ impl TextInput {
             content: text.into(),
             placeholder: SharedString::default(),
             always_placeholder: false,
+            titles: Rc::default(),
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -183,19 +258,19 @@ impl TextInput {
     }
 
     fn word_left(&mut self, _: &WordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(word_start(&self.content, self.cursor_offset()), window, cx);
+        self.move_to(self.word_start(self.cursor_offset()), window, cx);
     }
 
     fn word_right(&mut self, _: &WordRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(word_end(&self.content, self.cursor_offset()), window, cx);
+        self.move_to(self.word_end(self.cursor_offset()), window, cx);
     }
 
     fn select_word_left(&mut self, _: &SelectWordLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(word_start(&self.content, self.cursor_offset()), window, cx);
+        self.select_to(self.word_start(self.cursor_offset()), window, cx);
     }
 
     fn select_word_right(&mut self, _: &SelectWordRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(word_end(&self.content, self.cursor_offset()), window, cx);
+        self.select_to(self.word_end(self.cursor_offset()), window, cx);
     }
 
     /// Shift+↑: extend one visual line up, or to the start from the first line.
@@ -258,7 +333,7 @@ impl TextInput {
                 cx.emit(InputEvent::BackspaceAtStart);
                 return;
             }
-            self.select_to(word_start(&self.content, self.cursor_offset()), window, cx)
+            self.select_to(self.word_start(self.cursor_offset()), window, cx)
         }
         self.replace_text_in_range(None, "", window, cx)
     }
@@ -275,6 +350,11 @@ impl TextInput {
     }
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.platform
+            && let Some(id) = self.link_at(event.position)
+        {
+            return cx.emit(InputEvent::Open(id));
+        }
         self.is_selecting = true;
         window.focus(&self.focus_handle, cx);
         if event.modifiers.shift {
@@ -291,6 +371,8 @@ impl TextInput {
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        } else if event.modifiers.platform {
+            cx.notify(); // repaint so the pointing-hand cursor follows ⌘ over links
         }
     }
 
@@ -327,19 +409,45 @@ impl TextInput {
     }
 
     fn cursor_position(&self) -> Option<Point<Pixels>> {
-        self.last_layout.as_ref()?.position_for_index(self.cursor_offset(), self.last_line_height)
+        let d = to_display(&self.shown().1, self.cursor_offset());
+        self.last_layout.as_ref()?.position_for_index(d, self.last_line_height)
+    }
+
+    /// Display text and links for the current content.
+    fn shown(&self) -> (String, Vec<Link>) {
+        layout_links(&self.content, &self.titles)
+    }
+
+    fn word_start(&self, off: usize) -> usize {
+        snap(&self.shown().1, word_start(&self.content, off), false)
+    }
+
+    fn word_end(&self, off: usize) -> usize {
+        snap(&self.shown().1, word_end(&self.content, off), true)
+    }
+
+    /// Target of the link label under window position `position`, if any.
+    fn link_at(&self, position: Point<Pixels>) -> Option<String> {
+        let (layout, bounds) = (self.last_layout.as_ref()?, self.last_bounds?);
+        let (text, links) = self.shown();
+        if layout.text != text.as_str() || !bounds.contains(&position) {
+            return None;
+        }
+        let d = layout.index_for_position(position - bounds.origin, self.last_line_height).ok()?;
+        links.into_iter().find(|l| l.shown.contains(&d)).map(|l| l.id)
     }
 
     /// Byte index for a point relative to the text's top-left corner.
     fn index_for_local(&self, local: Point<Pixels>) -> usize {
         let Some(layout) = self.last_layout.as_ref() else { return 0 };
-        if layout.text != self.content {
+        let (text, links) = self.shown();
+        if layout.text != text.as_str() {
             return self.content.len().min(self.cursor_offset());
         }
         if local.y < px(0.) {
             return 0;
         }
-        layout.closest_index_for_position(local, self.last_line_height).unwrap_or_else(|ix| ix)
+        from_display(&links, layout.closest_index_for_position(local, self.last_line_height).unwrap_or_else(|ix| ix))
     }
 
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
@@ -401,15 +509,19 @@ impl TextInput {
         self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
     }
 
+    // Boundaries skip whole link tokens, so arrows jump over them and ⌫/⌦ delete them whole.
     fn previous_boundary(&self, offset: usize) -> usize {
-        self.content.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0)
+        let ix = self.content.grapheme_indices(true).rev().find_map(|(idx, _)| (idx < offset).then_some(idx)).unwrap_or(0);
+        snap(&self.shown().1, ix, false)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
-        self.content
+        let ix = self
+            .content
             .grapheme_indices(true)
             .find_map(|(idx, _)| (idx > offset).then_some(idx))
-            .unwrap_or(self.content.len())
+            .unwrap_or(self.content.len());
+        snap(&self.shown().1, ix, true)
     }
 
     /// Text to draw and its runs (placeholder or content, with the IME underline).
@@ -423,23 +535,34 @@ impl TextInput {
             run.strikethrough = None;
             return (text, vec![run]);
         }
-        let run = style.to_run(self.content.len());
-        let runs = match &self.marked_range {
-            Some(m) => vec![
-                TextRun { len: m.start, ..run.clone() },
-                TextRun {
-                    len: m.end - m.start,
-                    underline: Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false }),
-                    ..run.clone()
-                },
-                TextRun { len: self.content.len() - m.end, ..run },
-            ]
-            .into_iter()
-            .filter(|r| r.len > 0)
-            .collect(),
-            None => vec![run],
-        };
-        (self.content.clone(), runs)
+        let (text, links) = self.shown();
+        let base = style.to_run(0);
+        let marked = self.marked_range.as_ref().map(|m| to_display(&links, m.start)..to_display(&links, m.end));
+        // Cut the text wherever a link label or the IME composition starts or ends.
+        let mut cuts = vec![0, text.len()];
+        cuts.extend(links.iter().flat_map(|l| [l.shown.start, l.shown.end]));
+        cuts.extend(links.iter().filter_map(|l| l.caption.clone()).flat_map(|c| [c.start, c.end]));
+        cuts.extend(marked.iter().flat_map(|m| [m.start, m.end]));
+        cuts.sort();
+        cuts.dedup();
+        let runs = cuts
+            .windows(2)
+            .map(|w| {
+                let mut run = TextRun { len: w[1] - w[0], ..base.clone() };
+                if let Some(l) = links.iter().find(|l| l.shown.start <= w[0] && w[1] <= l.shown.end) {
+                    run.color = if l.found { theme::accent() } else { theme::tertiary() }.into();
+                    run.background_color = Some(theme::accent_soft().into());
+                    run.strikethrough = None;
+                } else if links.iter().any(|l| l.caption.as_ref().is_some_and(|c| c.start <= w[0] && w[1] <= c.end)) {
+                    run.color = theme::secondary().into();
+                }
+                if marked.as_ref().is_some_and(|m| m.start <= w[0] && w[1] <= m.end) {
+                    run.underline = Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false });
+                }
+                run
+            })
+            .collect();
+        (text.into(), runs)
     }
 }
 
@@ -541,13 +664,14 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let layout = self.last_layout.as_ref()?;
-        if layout.text != self.content {
+        let (text, links) = self.shown();
+        if layout.text != text.as_str() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
         let lh = self.last_line_height;
-        let start = layout.position_for_index(range.start, lh)?;
-        let end = layout.position_for_index(range.end, lh).filter(|e| e.y == start.y).unwrap_or(start);
+        let start = layout.position_for_index(to_display(&links, range.start), lh)?;
+        let end = layout.position_for_index(to_display(&links, range.end), lh).filter(|e| e.y == start.y).unwrap_or(start);
         Some(Bounds::from_corners(bounds.origin + start, bounds.origin + point(end.x, end.y + lh)))
     }
 
@@ -570,6 +694,7 @@ struct PrepaintState {
     line: Option<WrappedLine>,
     cursor: Option<PaintQuad>,
     selection: Vec<PaintQuad>,
+    hitbox: Hitbox,
 }
 
 impl Element for TextElement {
@@ -631,11 +756,12 @@ impl Element for TextElement {
             .and_then(|lines| lines.into_iter().next())
             .unwrap_or_default();
 
+        let links = input.shown().1;
         let pos = |ix: usize| {
             if input.content.is_empty() {
                 return point(px(0.), px(0.));
             }
-            line.position_for_index(ix, lh).unwrap_or_default()
+            line.position_for_index(to_display(&links, ix), lh).unwrap_or_default()
         };
         let sel = input.selected_range.clone();
         let o = bounds.origin;
@@ -655,7 +781,8 @@ impl Element for TextElement {
             };
             (None, quads)
         };
-        PrepaintState { line: Some(line), cursor, selection }
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        PrepaintState { line: Some(line), cursor, selection, hitbox }
     }
 
     fn paint(
@@ -668,7 +795,14 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
+        let input = self.input.read(cx);
+        let focus_handle = input.focus_handle.clone();
+        if window.modifiers().platform
+            && prepaint.hitbox.is_hovered(window)
+            && input.link_at(window.mouse_position()).is_some()
+        {
+            window.set_cursor_style(CursorStyle::PointingHand, &prepaint.hitbox);
+        }
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         for quad in prepaint.selection.drain(..) {
             window.paint_quad(quad)
@@ -739,6 +873,23 @@ impl Focusable for TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_offsets_map_both_ways_and_snap() {
+        let titles = vec![("a1".to_string(), SharedString::from("Ñu"))];
+        let content = "x [[#a1]](usa) y [[#zz]]";
+        let (text, links) = layout_links(content, &titles);
+        assert_eq!(text, "x Ñu(usa) y Nota eliminada");
+        assert_eq!((links[0].found, links[1].found), (true, false));
+        assert_eq!(links[0].caption.clone().map(|c| &text[c]), Some("(usa)"));
+        assert_eq!(to_display(&links, 2), 2); // before the token
+        assert_eq!(to_display(&links, 9), 2 + "Ñu".len()); // after it
+        assert_eq!(to_display(&links, content.len()), text.len());
+        assert_eq!(from_display(&links, 3), 2); // inside the label, nearer its start
+        assert_eq!(from_display(&links, 4), 9); // nearer its end
+        assert_eq!(from_display(&links, text.len()), content.len());
+        assert_eq!((snap(&links, 4, false), snap(&links, 4, true), snap(&links, 10, true)), (2, 9, 10));
+    }
 
     #[test]
     fn word_jumps() {

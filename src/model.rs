@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -14,7 +15,7 @@ pub enum Kind {
     Quote,
     Divider,
     Table { rows: Vec<Vec<String>> },
-    /// Directional link to note `target`; the block's text is the caption.
+    /// Legacy block-level link to note `target`; `Note::migrate` turns it into inline `[[target]]`.
     Relation { target: String },
 }
 
@@ -64,15 +65,69 @@ pub fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// Relations pointing at note `id` from other notes: (source id, source title, caption).
+/// An inline link in block text: `[[#id]]`, optionally followed (directly or after one space) by `(caption)`.
+#[derive(Debug, PartialEq)]
+pub struct Link<'a> {
+    pub token: Range<usize>,
+    pub id: &'a str,
+    /// Bytes of the caption including its parentheses; plain, editable text.
+    pub caption: Option<Range<usize>>,
+}
+
+impl Link<'_> {
+    /// The caption without its parentheses.
+    pub fn caption_text<'t>(&self, text: &'t str) -> Option<&'t str> {
+        self.caption.clone().map(|r| &text[r.start + 1..r.end - 1])
+    }
+}
+
+/// Every inline link in `text`. The `#` sets stored ids apart from names typed by hand ("[[Proyecto]]").
+// shortcut: a literal "[[#abc]]" typed by hand also counts as a link; escape it if that ever bites.
+pub fn links(text: &str) -> Vec<Link<'_>> {
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(i) = text[from..].find("[[#").map(|i| from + i) {
+        let id_len = text[i + 3..].bytes().take_while(u8::is_ascii_alphanumeric).count();
+        let end = i + 3 + id_len;
+        if id_len == 0 || !text[end..].starts_with("]]") {
+            from = i + 1;
+            continue;
+        }
+        let after = end + 2;
+        let open = if text[after..].starts_with('(') { Some(after) } else { text[after..].starts_with(" (").then_some(after + 1) };
+        let caption = open.and_then(|o| text[o..].find(')').map(|c| o..o + c + 1));
+        out.push(Link { token: i..after, id: &text[i + 3..end], caption });
+        from = after;
+    }
+    out
+}
+
+/// `text` with every link token shown as its note's title ("Nota eliminada" when `title_of` has none).
+pub fn expand(text: &str, title_of: impl Fn(&str) -> Option<String>) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for l in links(text) {
+        out.push_str(&text[last..l.token.start]);
+        out.push_str(&title_of(l.id).unwrap_or_else(|| "Nota eliminada".into()));
+        last = l.token.end;
+    }
+    out + &text[last..]
+}
+
+/// Blocks of other notes linking to note `id`: (source id, source title, the link's caption or else
+/// the raw block text).
 pub fn incoming(notes: &[Note], id: &str) -> Vec<(String, String, String)> {
     notes
         .iter()
         .filter(|n| n.id != id)
         .flat_map(|n| {
-            n.blocks.iter().filter_map(move |b| match &b.kind {
-                Kind::Relation { target } if target == id => Some((n.id.clone(), n.title.clone(), b.text.clone())),
-                _ => None,
+            n.blocks.iter().filter_map(move |b| {
+                let to_id: Vec<_> = links(&b.text).into_iter().filter(|l| l.id == id).collect();
+                if to_id.is_empty() {
+                    return None;
+                }
+                let caption = to_id.iter().find_map(|l| l.caption_text(&b.text)).unwrap_or(&b.text);
+                Some((n.id.clone(), n.title.clone(), caption.to_string()))
             })
         })
         .collect()
@@ -117,6 +172,16 @@ impl Note {
         let mut note = Note { id: format!("{:x}", now_millis()), title: String::new(), updated_at: now_millis(), blocks: vec![] };
         note.blocks.push(note.block(Kind::Text, String::new(), 0));
         note
+    }
+
+    /// Turn legacy `Relation` blocks into text blocks with an inline link.
+    pub fn migrate(&mut self) {
+        for b in &mut self.blocks {
+            if let Kind::Relation { target } = &b.kind {
+                b.text = if b.text.is_empty() { format!("[[#{target}]]") } else { format!("[[#{target}]]({})", b.text) };
+                b.kind = Kind::Text;
+            }
+        }
     }
 
     pub fn next_id(&self) -> u64 {
@@ -486,15 +551,42 @@ mod tests {
     }
 
     #[test]
-    fn incoming_lists_relations_from_other_notes() {
-        let rel = |t: &str| Kind::Relation { target: t.into() };
-        let mut a = note(&[(rel("b"), "usa", 0), (Kind::Text, "x", 0), (rel("c"), "no", 0), (rel("b"), "cita", 0)]);
+    fn incoming_lists_inline_links_from_other_notes() {
+        let mut a = note(&[
+            (Kind::Text, "usa [[#b]]", 0),
+            (Kind::Text, "x [[b]]", 0),
+            (Kind::Text, "[[#c]](no)", 0),
+            (Kind::Bullet, "cita [[#b]] y [[#b]] (depende de)", 0),
+        ]);
         a.id = "a".into();
         a.title = "A".into();
-        let mut b = note(&[(rel("b"), "yo mismo", 0)]);
+        let mut b = note(&[(Kind::Text, "yo mismo [[#b]]", 0)]);
         b.id = "b".into();
         let got = incoming(&[a, b], "b");
         let s = |x: &str| x.to_string();
-        assert_eq!(got, [(s("a"), s("A"), s("usa")), (s("a"), s("A"), s("cita"))]);
+        assert_eq!(got, [(s("a"), s("A"), s("usa [[#b]]")), (s("a"), s("A"), s("depende de"))]);
+    }
+
+    #[test]
+    fn links_and_expand() {
+        let t = "ñ [[#ab1]](usa) [[#c]] (cita) [[#d]]  (no) [[#e]](abierto [[ab1]] [[#]] [[[#f]] fin";
+        let got: Vec<_> = links(t).into_iter().map(|l| (&t[l.token.clone()], l.id, l.caption_text(t))).collect();
+        assert_eq!(got, [
+            ("[[#ab1]]", "ab1", Some("usa")),
+            ("[[#c]]", "c", Some("cita")),
+            ("[[#d]]", "d", None),
+            ("[[#e]]", "e", None),
+            ("[[#f]]", "f", None),
+        ]);
+        let title = |id: &str| (id == "ab1").then(|| "Proyecto".to_string());
+        assert_eq!(expand("ver [[#ab1]](usa) y [[#zz]]", title), "ver Proyecto(usa) y Nota eliminada");
+    }
+
+    #[test]
+    fn migrate_turns_relation_blocks_into_links() {
+        let mut n = note(&[(Kind::Relation { target: "b".into() }, "depende", 1), (Kind::Relation { target: "c".into() }, "", 0)]);
+        n.migrate();
+        let got: Vec<_> = n.blocks.iter().map(|b| (b.kind.clone(), b.text.as_str(), b.indent)).collect();
+        assert_eq!(got, [(Kind::Text, "[[#b]](depende)", 1), (Kind::Text, "[[#c]]", 0)]);
     }
 }

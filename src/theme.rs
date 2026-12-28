@@ -12,6 +12,7 @@ pub fn ink() -> Rgba { rgb(0x1C1C1F) }
 pub fn secondary() -> Rgba { rgb(0x5F5F68) }
 pub fn tertiary() -> Rgba { rgb(0x76767E) }
 pub fn accent() -> Rgba { rgb(0x0B63D6) }
+pub fn accent_soft() -> Rgba { rgb(0xE8F0FC) }
 pub fn accent_selection() -> Rgba { rgb(0xCFE0FA) }
 pub fn danger() -> Rgba { rgb(0xC4313A) }
 pub fn danger_soft() -> Rgba { rgb(0xFBEDEE) }

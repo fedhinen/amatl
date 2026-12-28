@@ -14,7 +14,10 @@ pub fn load_all(dir: &Path) -> Vec<Note> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .filter_map(|p| match fs::read(&p).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
-            Ok(note) => Some(note),
+            Ok(mut note) => {
+                Note::migrate(&mut note);
+                Some(note)
+            }
             Err(e) => {
                 eprintln!("amatl: no se pudo leer {}: {e}", p.display());
                 None

@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use crate::editor::{EditorEvent, NoteEditor};
-use crate::model::{Note, incoming};
+use crate::model::{Note, expand, incoming};
 use crate::{storage, theme};
 
 actions!(amatl, [NewNote]);
@@ -48,6 +48,7 @@ impl AppView {
                 this.save(note, cx);
             }
             EditorEvent::Open(id) => this.select(id, window, cx),
+            EditorEvent::Create(note) => this.save(note.clone(), cx),
         });
         self.editor = Some((editor, sub));
         self.refresh_links(cx);
@@ -66,14 +67,16 @@ impl AppView {
         cx.notify();
     }
 
-    /// Give the editor the other notes' titles (for "@") and the relations pointing at its note.
+    /// Give the editor every note's title (for "@" and link labels) and the links pointing at its note.
     // shortcut: rescans every note on each save; index relations if there are thousands of notes.
     fn refresh_links(&self, cx: &mut Context<Self>) {
         let Some((editor, _)) = &self.editor else { return };
         let id = editor.read(cx).note.id.clone();
         let name = |t: &str| SharedString::from(if t.trim().is_empty() { "Sin título".to_string() } else { t.to_string() });
-        let titles = self.notes.iter().filter(|n| n.id != id).map(|n| (n.id.clone(), name(&n.title))).collect();
-        let inc = incoming(&self.notes, &id).into_iter().map(|(src, t, c)| (src, name(&t), c.into())).collect();
+        let titles: Vec<(String, SharedString)> = self.notes.iter().map(|n| (n.id.clone(), name(&n.title))).collect();
+        let title_of = |i: &str| titles.iter().find(|(t, _)| t == i).map(|(_, t)| t.to_string());
+        let inc = incoming(&self.notes, &id).into_iter().map(|(src, t, c)| (src, name(&t), expand(&c, title_of).into())).collect();
+        let titles = std::rc::Rc::new(titles);
         editor.update(cx, |e, cx| {
             e.titles = titles;
             e.incoming = inc;

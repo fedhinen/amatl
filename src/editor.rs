@@ -1,7 +1,7 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter, Focusable, FontWeight, IntoElement,
+    AnyElement, App, Context, CursorStyle, Entity, EntityInputHandler, EventEmitter, Focusable, FontWeight, IntoElement,
     MouseButton, Render, SharedString, ScrollHandle, Subscription, Window, actions, anchored, deferred, div, prelude::*,
     px, transparent_black,
 };
@@ -85,16 +85,35 @@ impl Render for DragGhost {
     }
 }
 
+/// What a menu entry does: turn the block into a kind, or insert an inline link to a note.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    Block(Kind),
+    Link(String),
+    /// Create a note with this title and link to it.
+    Create(String),
+}
+
 pub enum EditorEvent {
     Changed,
     /// Navigate to the note with this id.
     Open(String),
+    /// A note made from a link to a name that didn't exist yet; the app stores it.
+    Create(Note),
 }
 
-/// The "/" block menu, or with `mention` the "@" note picker.
+/// A name typed by hand as "[[name]]" ending at `cursor`: (start of its "[[", trimmed name).
+fn typed_link(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text[..cursor].strip_suffix("]]")?;
+    let open = before.rfind("[[")?;
+    let name = before[open + 2..].trim();
+    (!name.is_empty() && !name.starts_with('#') && !name.contains("]]")).then_some((open, name))
+}
+
+/// The "/" block menu, or with `at` (byte offset of the "[[") the note picker for an inline link.
 struct Slash {
     id: u64,
-    mention: bool,
+    at: Option<usize>,
     selected: usize,
     scroll: ScrollHandle,
 }
@@ -111,7 +130,7 @@ pub struct NoteEditor {
     typing: Option<Key>,
     last_typing: Option<(Key, u64)>,
     /// Set by AppView: (id, title) of every other note, and relations pointing here (source id, title, caption).
-    pub titles: Vec<(String, SharedString)>,
+    pub titles: Rc<Vec<(String, SharedString)>>,
     pub incoming: Vec<(String, SharedString, SharedString)>,
 }
 
@@ -128,7 +147,7 @@ impl NoteEditor {
             redo: vec![],
             typing: None,
             last_typing: None,
-            titles: vec![],
+            titles: Rc::default(),
             incoming: vec![],
         }
     }
@@ -278,6 +297,9 @@ impl NoteEditor {
     }
 
     fn on_input(&mut self, key: Key, input: &Entity<TextInput>, ev: InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let InputEvent::Open(id) = ev {
+            return cx.emit(EditorEvent::Open(id));
+        }
         if key == TITLE {
             match ev {
                 InputEvent::Changed => {
@@ -307,17 +329,28 @@ impl NoteEditor {
         match ev {
             InputEvent::Changed => {
                 let text = input.read(cx).text().to_string();
-                let mention = match text.chars().next() {
-                    Some('/') => Some(false),
-                    Some('@') => Some(true),
-                    _ => None,
+                let cursor = input.read(cx).cursor_offset();
+                // "[[name]]" closed by hand: link to the note with that title, creating it if needed.
+                if let Some((open, name)) = typed_link(&text, cursor) {
+                    let lower = name.to_lowercase();
+                    let found = self.titles.iter().find(|(_, t)| t.to_lowercase() == lower).map(|(i, _)| i.clone());
+                    let target = found.unwrap_or_else(|| self.create_note(name, cx));
+                    self.note.blocks[idx].text = text.clone();
+                    return self.insert_link(idx, open..cursor, &target, window, cx);
+                }
+                let open = |s: &Slash| match s.at {
+                    None => text.starts_with('/'),
+                    Some(at) => cursor >= at + 2 && text.get(at..cursor).is_some_and(|q| q.starts_with("[[")),
                 };
-                if let Some(slash) = self.slash.as_mut().filter(|s| s.id == key.0 && Some(s.mention) == mention) {
+                let at_typed = text[..cursor].ends_with("[[");
+                if let Some(slash) = self.slash.as_mut().filter(|s| s.id == key.0 && open(s)) {
                     slash.selected = 0;
                     slash.scroll.scroll_to_item(0);
-                } else if let (Some(mention), 1) = (mention, text.len()) {
-                    self.slash = Some(Slash { id: key.0, mention, selected: 0, scroll: ScrollHandle::new() });
-                } else if mention.is_none() {
+                } else if text == "/" {
+                    self.slash = Some(Slash { id: key.0, at: None, selected: 0, scroll: ScrollHandle::new() });
+                } else if at_typed {
+                    self.slash = Some(Slash { id: key.0, at: Some(cursor - 2), selected: 0, scroll: ScrollHandle::new() });
+                } else {
                     self.slash = None;
                 }
                 if self.note.blocks[idx].kind == Kind::Text
@@ -367,14 +400,13 @@ impl NoteEditor {
                 self.note.indent(idx, ev == InputEvent::Tab);
                 self.changed(cx);
             }
-            InputEvent::Escape => {}
+            InputEvent::Escape | InputEvent::Open(_) => {}
         }
     }
 
     /// Keys while the slash menu is open. Returns true when the key was consumed.
     fn on_slash_key(&mut self, idx: usize, ev: InputEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(mention) = self.slash.as_ref().map(|s| s.mention) else { return false };
-        let items = self.menu_items(mention, self.note.blocks[idx].text.get(1..).unwrap_or(""));
+        let items = self.menu(idx, cx);
         let Some(slash) = self.slash.as_mut() else { return false };
         match ev {
             InputEvent::Up | InputEvent::Down if !items.is_empty() => {
@@ -385,9 +417,9 @@ impl NoteEditor {
             }
             InputEvent::Escape => self.slash = None,
             InputEvent::Enter if !items.is_empty() => {
-                let kind = items[slash.selected.min(items.len() - 1)].2.clone();
-                let len = self.note.blocks[idx].text.len();
-                self.apply_kind(idx, kind, len, window, cx);
+                let pick = items[slash.selected.min(items.len() - 1)].2.clone();
+                self.pick(idx, pick, window, cx);
+                return true;
             }
             InputEvent::Changed => return false,
             _ => {
@@ -399,17 +431,84 @@ impl NoteEditor {
         true
     }
 
-    /// Menu entries (label, icon, kind): block kinds for "/", other notes by title for "@".
-    fn menu_items(&self, mention: bool, query: &str) -> Vec<(SharedString, SharedString, Kind)> {
+    /// Entries of the open menu over block `idx`, filtered by what was typed after "/" or "@".
+    fn menu(&self, idx: usize, cx: &App) -> Vec<(SharedString, SharedString, Pick)> {
+        let text = &self.note.blocks[idx].text;
+        let Some(slash) = &self.slash else { return vec![] };
+        let query = match slash.at {
+            None => text.get(1..),
+            Some(at) => {
+                let cursor = self.inputs.get(&(slash.id, 0, 0)).map_or(text.len(), |(i, _)| i.read(cx).cursor_offset());
+                text.get(at + 2..cursor)
+            }
+        };
+        self.menu_items(slash.at.is_some(), query.unwrap_or(""))
+    }
+
+    /// Menu entries (label, icon, pick): block kinds for "/"; for "[[" other notes by title, plus
+    /// "Crear «query»" when no title is exactly the query.
+    fn menu_items(&self, mention: bool, query: &str) -> Vec<(SharedString, SharedString, Pick)> {
         if !mention {
-            return filter_items(query).into_iter().map(|i| (ITEMS[i].0.into(), ITEMS[i].2.into(), item_kind(i))).collect();
+            return filter_items(query).into_iter().map(|i| (ITEMS[i].0.into(), ITEMS[i].2.into(), Pick::Block(item_kind(i)))).collect();
         }
-        let q = query.to_lowercase();
-        self.titles
+        let q = query.trim().to_lowercase();
+        let mut items: Vec<_> = self
+            .titles
             .iter()
-            .filter(|(_, t)| t.to_lowercase().contains(&q))
-            .map(|(id, t)| (t.clone(), "→".into(), Kind::Relation { target: id.clone() }))
-            .collect()
+            .filter(|(id, t)| *id != self.note.id && t.to_lowercase().contains(&q))
+            .map(|(id, t)| (t.clone(), "→".into(), Pick::Link(id.clone())))
+            .collect();
+        if !q.is_empty() && !self.titles.iter().any(|(_, t)| t.to_lowercase() == q) {
+            let name = query.trim().to_string();
+            items.push((format!("Crear «{name}»").into(), "+".into(), Pick::Create(name)));
+        }
+        items
+    }
+
+    /// Apply a menu entry to block `idx`: change its kind, or replace "[[query" with a link token.
+    fn pick(&mut self, idx: usize, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+        let target = match pick {
+            Pick::Block(kind) => {
+                let len = self.note.blocks[idx].text.len();
+                return self.apply_kind(idx, kind, len, window, cx);
+            }
+            Pick::Link(target) => target,
+            Pick::Create(name) => self.create_note(&name, cx),
+        };
+        let Some(at) = self.slash.as_ref().and_then(|s| s.at) else { return };
+        let text = &self.note.blocks[idx].text;
+        let cursor = self.inputs.get(&(self.note.blocks[idx].id, 0, 0)).map_or(text.len(), |(i, _)| i.read(cx).cursor_offset());
+        let end = if cursor >= at + 2 && text.get(at..cursor).is_some() { cursor } else { (at + 2).min(text.len()) };
+        self.insert_link(idx, at..end, &target, window, cx);
+    }
+
+    /// Replace `range` of block `idx` with a link token to `target` and put the cursor after it.
+    fn insert_link(&mut self, idx: usize, range: std::ops::Range<usize>, target: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.slash = None;
+        let key = (self.note.blocks[idx].id, 0, 0);
+        // No trailing space: typing "(" right away starts the caption.
+        let link = format!("[[#{target}]]");
+        self.note.blocks[idx].text.replace_range(range.clone(), &link);
+        let cursor = range.start + link.len();
+        self.sync(key, cursor, window, cx);
+        self.focus(key, cursor, window, cx);
+        self.typing = None;
+        self.changed(cx);
+    }
+
+    /// Make a new note titled `name` (the app stores it via `EditorEvent::Create`) and return its id.
+    fn create_note(&mut self, name: &str, cx: &mut Context<Self>) -> String {
+        let mut note = Note::new();
+        // Ids come from the clock: bump past any note made in the same millisecond.
+        while note.id == self.note.id || self.titles.iter().any(|(i, _)| *i == note.id) {
+            note.id = format!("{:x}", u64::from_str_radix(&note.id, 16).unwrap_or(0) + 1);
+        }
+        note.title = name.to_string();
+        // Known right away, so the new link's label resolves before the app refreshes the titles.
+        Rc::make_mut(&mut self.titles).push((note.id.clone(), name.to_string().into()));
+        let id = note.id.clone();
+        cx.emit(EditorEvent::Create(note));
+        id
     }
 
     /// Convert block `idx` into `kind`, dropping its first `strip` bytes ("/query" or a markdown prefix).
@@ -479,7 +578,7 @@ impl NoteEditor {
                     self.move_focus(idx, false, window, cx)
                 }
             }
-            InputEvent::BackspaceAtStart | InputEvent::Escape => {}
+            InputEvent::BackspaceAtStart | InputEvent::Escape | InputEvent::Open(_) => {}
         }
     }
 
@@ -587,12 +686,12 @@ impl NoteEditor {
             Kind::Todo { .. } => (14., 24., FontWeight::NORMAL, 1., "Tarea".into(), true),
             Kind::Toggle { .. } => (14., 24., FontWeight::NORMAL, 1., "Desplegable".into(), true),
             Kind::Quote => (14., 24., FontWeight::NORMAL, 1., "Cita".into(), false),
-            Kind::Relation { .. } => (14., 24., FontWeight::NORMAL, 1., "Describe la relación".into(), true),
             _ => (14., 24., FontWeight::NORMAL, 1., "Escribe '/' para ver los bloques".into(), false),
         };
         input.update(cx, |i, _| {
             i.placeholder = SharedString::from(placeholder);
             i.always_placeholder = always;
+            i.titles = self.titles.clone();
         });
         let checked = block.kind == Kind::Todo { checked: true };
         let mut text = div().flex_1().min_w_0().text_size(px(size)).line_height(px(lh)).font_weight(weight);
@@ -671,31 +770,6 @@ impl NoteEditor {
                     .child(div().h(px(lh)).flex().items_center().text_size(px(16.)).child("💡"))
                     .child(text),
             ),
-            Kind::Relation { target } => {
-                let title = self.titles.iter().find(|(i, _)| i == target).map(|(_, t)| t.clone());
-                let target = target.clone();
-                let chip = div()
-                    .id(("relation", id))
-                    .flex_none()
-                    .h(px(lh))
-                    .mr(px(8.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.))
-                    .bg(theme::tile_neutral())
-                    .text_size(px(13.))
-                    .map(|d| match title {
-                        Some(t) => d
-                            .cursor_pointer()
-                            .text_color(theme::accent())
-                            .hover(|s| s.bg(theme::hover()))
-                            .child(format!("→ {t}"))
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(EditorEvent::Open(target.clone())))),
-                        None => d.text_color(theme::tertiary()).child("→ Nota eliminada"),
-                    });
-                row.child(chip).child(text)
-            }
             Kind::Quote => row.child(div().w_full().my(px(quote_my)).pl(px(12.)).border_l(px(3.)).border_color(theme::ink()).child(text)),
             _ => row.child(text),
         };
@@ -708,8 +782,8 @@ impl NoteEditor {
     }
 
     fn render_slash_menu(&self, idx: usize, indent: u8, cx: &mut Context<Self>) -> impl IntoElement {
-        let mention = self.slash.as_ref().is_some_and(|s| s.mention);
-        let items = self.menu_items(mention, self.note.blocks[idx].text.get(1..).unwrap_or(""));
+        let mention = self.slash.as_ref().is_some_and(|s| s.at.is_some());
+        let items = self.menu(idx, cx);
         let selected = self.slash.as_ref().map_or(0, |s| s.selected.min(items.len().saturating_sub(1)));
         let menu = div()
             .id("slash-menu")
@@ -730,7 +804,7 @@ impl NoteEditor {
             .text_color(theme::ink())
             .child(div().px(px(8.)).py(px(4.)).text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::tertiary()).child(if mention { "Notas" } else { "Bloques" }))
             .when(items.is_empty(), |d| d.child(div().px(px(8.)).py(px(6.)).text_color(theme::secondary()).child("Sin resultados")))
-            .children(items.into_iter().enumerate().map(|(pos, (label, icon, kind))| {
+            .children(items.into_iter().enumerate().map(|(pos, (label, icon, pick))| {
                 div()
                     .id(("slash-item", pos))
                     .h(px(32.))
@@ -761,8 +835,7 @@ impl NoteEditor {
                         if let Some(slash) = &this.slash
                             && let Some(i) = this.note.index_of(slash.id)
                         {
-                            let len = this.note.blocks[i].text.len();
-                            this.apply_kind(i, kind.clone(), len, window, cx);
+                            this.pick(i, pick.clone(), window, cx);
                         }
                     }))
             }));
@@ -1000,13 +1073,25 @@ mod tests {
     }
 
     #[test]
+    fn typed_link_finds_names_closed_by_hand() {
+        let t = "ver [[ Proyecto Ñ ]]";
+        assert_eq!(typed_link(t, t.len()), Some((4, "Proyecto Ñ")));
+        assert_eq!(typed_link("a [[b]] c]]", 11), None);
+        assert_eq!(typed_link("[[#ab]]", 7), None); // a stored token, not a name
+        assert_eq!(typed_link("[[]]", 4), None);
+        assert_eq!(typed_link("[[x]] y", 7), None);
+    }
+
+    #[test]
     fn mention_menu_filters_titles() {
         let mut e = NoteEditor::new(Note::new());
-        e.titles = vec![("a".into(), "Proyecto Ñandú".into()), ("b".into(), "Compras".into())];
+        e.titles = Rc::new(vec![("a".into(), "Proyecto Ñandú".into()), ("b".into(), "Compras".into())]);
         let got: Vec<_> = e.menu_items(true, "ñan").into_iter().map(|(_, _, k)| k).collect();
-        assert_eq!(got, [Kind::Relation { target: "a".into() }]);
+        assert_eq!(got, [Pick::Link("a".into()), Pick::Create("ñan".into())]);
+        let got: Vec<_> = e.menu_items(true, " compras ").into_iter().map(|(_, _, k)| k).collect();
+        assert_eq!(got, [Pick::Link("b".into())]); // exact title: nothing to create
         assert_eq!(e.menu_items(true, "").len(), 2);
-        assert_eq!(e.menu_items(false, "h2")[0].2, Kind::Heading { level: 2 });
+        assert_eq!(e.menu_items(false, "h2")[0].2, Pick::Block(Kind::Heading { level: 2 }));
     }
 
     #[test]

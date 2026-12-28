@@ -1,0 +1,1004 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'block_field.dart';
+import 'model.dart';
+import 'theme.dart' as theme;
+import 'widgets.dart';
+
+/// (block id, row, col). The title is block id 0; text blocks use row/col 0; table cells use their row/col.
+typedef FieldId = (int, int, int);
+const titleField = (0, 0, 0);
+
+const _indent = 24.0;
+
+/// Room left of the blocks for the drag handle.
+const _gutter = 20.0;
+
+/// Table spacing, shared with the drag handle so it centers on the header row.
+const _tablePy = 6.0;
+const _cellPy = 5.0;
+const _cellLh = 22.0;
+
+/// Slash-menu entries: label, search keywords, glyph, kind.
+const _items = [
+  ('Texto', 'texto text parrafo', 'T', Kind.text),
+  ('Título 1', 'titulo h1 heading encabezado', 'H1', Kind.heading(1)),
+  ('Título 2', 'titulo h2 heading encabezado', 'H2', Kind.heading(2)),
+  ('Título 3', 'titulo h3 heading encabezado', 'H3', Kind.heading(3)),
+  ('Título 4', 'titulo h4 heading encabezado', 'H4', Kind.heading(4)),
+  ('Lista con viñetas', 'lista vinetas bullet', '•', Kind.bullet),
+  ('Lista numerada', 'lista numerada numbered', '1.', Kind.numbered),
+  ('Tareas', 'tareas todo checkbox pendiente', '☑', Kind.todo(false)),
+  ('Desplegable', 'desplegable toggle', '▸', Kind.toggle(true)),
+  ('Destacado', 'destacado callout', '💡', Kind.callout),
+  ('Cita', 'cita quote', '❝', Kind.quote),
+  ('Divisor', 'divisor divider linea separador', '—', Kind.divider),
+  ('Tabla', 'tabla table', '▦', Kind.newTable),
+];
+
+/// What a menu entry does.
+sealed class Pick {}
+
+/// Turn the block into a kind.
+class PickKind extends Pick {
+  final Kind kind;
+  PickKind(this.kind);
+}
+
+/// Insert an inline link to a note.
+class PickLink extends Pick {
+  final String id;
+  PickLink(this.id);
+}
+
+/// Create a note with this title and link to it.
+class PickCreate extends Pick {
+  final String title;
+  PickCreate(this.title);
+}
+
+typedef MenuItem = ({String label, String icon, Pick pick});
+
+/// Entries of the "/" menu.
+List<MenuItem> blockItems(String query) {
+  final q = query.toLowerCase();
+  return [
+    for (final (label, words, icon, kind) in _items)
+      if (label.toLowerCase().contains(q) || words.contains(q)) (label: label, icon: icon, pick: PickKind(kind)),
+  ];
+}
+
+/// Entries of the "[[" menu: notes by title except `self`, plus "Crear «query»" when no title is
+/// exactly the query.
+List<MenuItem> linkItems(Map<String, String> titles, String self, String query) {
+  final name = query.trim();
+  final q = name.toLowerCase();
+  return [
+    for (final MapEntry(key: id, value: title) in titles.entries)
+      if (id != self && title.toLowerCase().contains(q)) (label: title, icon: '→', pick: PickLink(id)),
+    if (q.isNotEmpty && !titles.values.any((t) => t.toLowerCase() == q))
+      (label: 'Crear «$name»', icon: '+', pick: PickCreate(name)),
+  ];
+}
+
+/// A name typed by hand as "[[name]]" ending at `cursor`: (start of its "[[", trimmed name).
+(int, String)? typedLink(String text, int cursor) {
+  var before = text.substring(0, cursor);
+  if (!before.endsWith(']]')) return null;
+  before = before.substring(0, before.length - 2);
+  final open = before.lastIndexOf('[[');
+  if (open < 0) return null;
+  final name = before.substring(open + 2).trim();
+  return name.isEmpty || name.startsWith('#') || name.contains(']]') ? null : (open, name);
+}
+
+/// Text of a field in `note`: the title, a block's text or a table cell ("" if gone).
+String textOf(Note note, FieldId field) {
+  if (field == titleField) return note.title;
+  final (id, r, c) = field;
+  final i = note.indexOf(id);
+  if (i < 0) return '';
+  final b = note.blocks[i];
+  if (b.kind.type != KindType.table) return b.text;
+  return b.kind.rows.elementAtOrNull(r)?.elementAtOrNull(c) ?? '';
+}
+
+/// Where the cursor goes after undo/redo replaces `before` with `after`: the first visible field
+/// whose text changed, at the end of the changed span. Null when no text changed.
+// shortcut: undoing an Enter split leaves the cursor at the end of the rejoined line, not at the
+// split point; store the caret with each undo entry if that matters.
+(FieldId, int)? undoCaret(Note before, Note after) {
+  final fields = [
+    titleField,
+    for (final b in after.visible().map((i) => after.blocks[i]))
+      if (b.kind.type == KindType.table)
+        for (var r = 0; r < b.kind.rows.length; r++)
+          for (var c = 0; c < b.kind.rows[r].length; c++) (b.id, r, c)
+      else if (b.kind != Kind.divider)
+        (b.id, 0, 0),
+  ];
+  for (final f in fields) {
+    final (old, now) = (textOf(before, f), textOf(after, f));
+    if (old == now) continue;
+    final shorter = old.length < now.length ? old.length : now.length;
+    var prefix = 0;
+    while (prefix < shorter && old.codeUnitAt(prefix) == now.codeUnitAt(prefix)) {
+      prefix++;
+    }
+    var suffix = 0;
+    while (suffix < shorter - prefix && old.codeUnitAt(old.length - 1 - suffix) == now.codeUnitAt(now.length - 1 - suffix)) {
+      suffix++;
+    }
+    return (f, now.length - suffix);
+  }
+  return null;
+}
+
+/// The "/" block menu, or with `at` (offset of the "[[") the note picker for an inline link.
+class _Slash {
+  final int id;
+  final int? at;
+  int selected = 0;
+  _Slash(this.id, this.at);
+}
+
+const _undoLimit = 200;
+
+/// Keystrokes in the same field closer than this are undone together.
+const _typingGroupMs = 1000;
+
+/// Edits its own copy of [note]; give it a new key to show another one.
+class NoteEditor extends StatefulWidget {
+  final Note note;
+
+  /// Titles of every note by id, for "[[" and link labels.
+  final Map<String, String> titles;
+
+  /// Links in other notes pointing here.
+  final List<Incoming> incoming;
+  final void Function(Note note) onChanged;
+  final void Function(String id) onOpen;
+
+  /// A note made from a link to a name that didn't exist yet; the app stores it.
+  final void Function(Note note) onCreate;
+
+  const NoteEditor({
+    super.key,
+    required this.note,
+    required this.titles,
+    required this.incoming,
+    required this.onChanged,
+    required this.onOpen,
+    required this.onCreate,
+  });
+
+  @override
+  State<NoteEditor> createState() => NoteEditorState();
+}
+
+class NoteEditorState extends State<NoteEditor> {
+  late Note note;
+
+  /// The note as of the last change; undo/redo hold older and undone ones.
+  late Note _saved;
+  final _undo = <Note>[];
+  final _redo = <Note>[];
+  final _fields = <FieldId, FieldState>{};
+  _Slash? _slash;
+
+  /// Last field typed in and when, to group keystrokes.
+  (FieldId, int)? _lastTyping;
+
+  @override
+  void initState() {
+    super.initState();
+    note = widget.note.clone();
+    _saved = widget.note;
+  }
+
+  @override
+  void dispose() {
+    for (final f in _fields.values) {
+      f.dispose();
+    }
+    super.dispose();
+  }
+
+  // ---- Fields and focus
+
+  FieldState _field(FieldId id) => _fields.putIfAbsent(id, () {
+        final f = FieldState(textOf(note, id));
+        // The menu only shows while its field has focus.
+        f.focus.addListener(() {
+          if (_slash != null && mounted) setState(() {});
+        });
+        return f;
+      });
+
+  void _focus(FieldId id, int cursor) {
+    final f = _field(id);
+    f.controller.setRaw(f.controller.raw, cursor);
+    f.focus.requestFocus();
+  }
+
+  void focusTitle() => _focus(titleField, note.title.length);
+
+  /// Push the model's text into a field after a structural edit.
+  void _sync(FieldId id, int cursor) => _field(id).controller.setRaw(textOf(note, id), cursor);
+
+  /// Drop fields whose block or table cell no longer exists.
+  void _prune() {
+    _fields.removeWhere((id, f) {
+      final (block, r, c) = id;
+      if (block == 0) return false;
+      final i = note.indexOf(block);
+      if (i >= 0) {
+        final kind = note.blocks[i].kind;
+        if (kind.type != KindType.table) {
+          if (r == 0 && c == 0) return false;
+        } else if (r < kind.rows.length && c < kind.rows[r].length) {
+          return false;
+        }
+      }
+      // Its widget is still mounted until the next frame.
+      WidgetsBinding.instance.addPostFrameCallback((_) => f.dispose());
+      return true;
+    });
+  }
+
+  /// Focus block `idx`: cursor at start, or at end when coming from below.
+  void _focusBlock(int idx, {bool fromBelow = false}) {
+    final b = note.blocks[idx];
+    if (b.kind.type == KindType.table) {
+      _focus((b.id, fromBelow ? b.kind.rows.length - 1 : 0, 0), 0);
+    } else {
+      _focus((b.id, 0, 0), fromBelow ? b.text.length : 0);
+    }
+  }
+
+  /// Focus the next/previous visible block that can take it (dividers can't), or the title.
+  void _moveFocus(int idx, {required bool forward}) {
+    final visible = note.visible();
+    final pos = visible.indexOf(idx);
+    final candidates = forward ? visible.skip(pos + 1) : visible.take(pos).toList().reversed;
+    final next = candidates.where((i) => note.blocks[i].kind != Kind.divider).firstOrNull;
+    if (next != null) {
+      _focusBlock(next, fromBelow: !forward);
+    } else if (!forward) {
+      focusTitle();
+    }
+  }
+
+  // ---- Changes and undo
+
+  /// Record and publish the edit just made to `note`; `typing` is the field being typed in, if any.
+  void _changed({FieldId? typing}) {
+    setState(() {});
+    if (note.sameAs(_saved)) return;
+    final now = nowMillis();
+    final last = _lastTyping;
+    if (typing == null || last == null || last.$1 != typing || now - last.$2 >= _typingGroupMs) {
+      _undo.add(_saved);
+      if (_undo.length > _undoLimit) _undo.removeAt(0);
+    }
+    _lastTyping = typing == null ? null : (typing, now);
+    _redo.clear();
+    _publish(now);
+  }
+
+  void _publish(int now) {
+    note.updatedAt = now;
+    _saved = note.clone();
+    widget.onChanged(_saved);
+  }
+
+  void undo() => _step(_undo, _redo);
+  void redo() => _step(_redo, _undo);
+
+  /// Swap the note with the top of `from`, push every field's text back and put the cursor where the
+  /// text changed.
+  void _step(List<Note> from, List<Note> to) {
+    if (from.isEmpty) return;
+    final prev = from.removeLast();
+    final caret = undoCaret(note, prev);
+    to.add(note);
+    note = prev.clone();
+    _lastTyping = null;
+    _slash = null;
+    _prune();
+    _fields.forEach((id, f) {
+      final text = textOf(note, id);
+      if (f.controller.raw != text) f.controller.setRaw(text, f.controller.rawCursor);
+    });
+    if (caret != null) _focus(caret.$1, caret.$2);
+    setState(() {});
+    _publish(nowMillis());
+  }
+
+  // ---- Input from fields
+
+  void _onTitleKey(FieldKey key) {
+    if (key != FieldKey.enter && key != FieldKey.down) return;
+    if (note.blocks.isEmpty) {
+      _appendTextBlock();
+    } else {
+      _focusBlock(0);
+    }
+  }
+
+  void _onTextChanged(int id) {
+    final idx = note.indexOf(id);
+    if (idx < 0) return;
+    final block = note.blocks[idx];
+    final field = (id, 0, 0);
+    final LinkController(raw: text, rawCursor: cursor) = _field(field).controller;
+    block.text = text;
+    // "[[name]]" closed by hand: link to the note with that title, creating it if needed.
+    if (typedLink(text, cursor) case (final open, final name)) {
+      final lower = name.toLowerCase();
+      final found = widget.titles.entries.where((e) => e.value.toLowerCase() == lower).firstOrNull?.key;
+      return _insertLink(idx, open, cursor, found ?? _createNote(name));
+    }
+    final slash = _slash;
+    final stillOpen = slash != null &&
+        slash.id == id &&
+        switch (slash.at) {
+          null => text.startsWith('/'),
+          final at => cursor >= at + 2 && text.startsWith('[[', at),
+        };
+    if (stillOpen) {
+      slash.selected = 0;
+    } else if (text == '/') {
+      _slash = _Slash(id, null);
+    } else if (text.substring(0, cursor).endsWith('[[')) {
+      _slash = _Slash(id, cursor - 2);
+    } else {
+      _slash = null;
+    }
+    if (block.kind == Kind.text) {
+      final md = markdownPrefix(text);
+      if (md != null && cursor == md.$2 && (md.$1 != Kind.divider || text.length == md.$2)) {
+        return _applyKind(idx, md.$1, md.$2);
+      }
+    }
+    _changed(typing: field);
+  }
+
+  void _onTextPaste(int id, List<String> lines) {
+    final idx = note.indexOf(id);
+    if (idx < 0) return;
+    _slash = null;
+    final (last, cursor) = note.pasteLines(idx, _field((id, 0, 0)).controller.rawCursor, lines);
+    _sync((id, 0, 0), note.blocks[idx].text.length);
+    _focus((note.blocks[last].id, 0, 0), cursor);
+    _changed();
+  }
+
+  void _onTextKey(int id, FieldKey key) {
+    final idx = note.indexOf(id);
+    if (idx < 0 || (_slash?.id == id && _onSlashKey(idx, key))) return;
+    switch (key) {
+      case FieldKey.enter:
+        final target = note.enter(idx, _field((id, 0, 0)).controller.rawCursor);
+        final text = textOf(note, (id, 0, 0));
+        _sync((id, 0, 0), text.length);
+        if (target != null) _focusBlock(target);
+        _changed();
+      case FieldKey.backspaceAtStart:
+        if (note.backspaceAtStart(idx) case (final target, final cursor)) {
+          final field = (note.blocks[target].id, 0, 0);
+          _prune();
+          _sync(field, cursor);
+          _focus(field, cursor);
+        }
+        _changed();
+      case FieldKey.up:
+        _moveFocus(idx, forward: false);
+      case FieldKey.down:
+        _moveFocus(idx, forward: true);
+      case FieldKey.tab || FieldKey.shiftTab:
+        note.indent(idx, deeper: key == FieldKey.tab);
+        _changed();
+      case FieldKey.escape:
+        break;
+    }
+  }
+
+  /// Keys while the slash menu is open. Returns true when the key was consumed.
+  bool _onSlashKey(int idx, FieldKey key) {
+    final slash = _slash!;
+    final items = _menu(idx);
+    if (key == FieldKey.escape) {
+      setState(() => _slash = null);
+      return true;
+    }
+    if (items.isNotEmpty) {
+      switch (key) {
+        case FieldKey.up || FieldKey.down:
+          setState(() => slash.selected = (slash.selected + (key == FieldKey.up ? -1 : 1)) % items.length);
+          return true;
+        case FieldKey.enter:
+          _pick(idx, items[slash.selected].pick);
+          return true;
+        default:
+      }
+    }
+    setState(() => _slash = null);
+    return false;
+  }
+
+  /// Entries of the open menu over block `idx`, filtered by what was typed after "/" or "[[".
+  List<MenuItem> _menu(int idx) {
+    final text = note.blocks[idx].text;
+    final at = _slash!.at;
+    if (at == null) return blockItems(text.isEmpty ? '' : text.substring(1));
+    return linkItems(widget.titles, note.id, text.substring(at + 2, _queryEnd(idx, at)));
+  }
+
+  /// End of the "[[query" that starts at `at`: the cursor, unless it moved before the query.
+  int _queryEnd(int idx, int at) {
+    final cursor = _field((note.blocks[idx].id, 0, 0)).controller.rawCursor;
+    return cursor >= at + 2 ? cursor : at + 2;
+  }
+
+  /// Apply a menu entry to block `idx`: change its kind, or replace "[[query" with a link token.
+  void _pick(int idx, Pick pick) {
+    if (pick is PickKind) return _applyKind(idx, pick.kind, note.blocks[idx].text.length);
+    final at = _slash?.at;
+    if (at == null) return;
+    final end = _queryEnd(idx, at);
+    _insertLink(idx, at, end, pick is PickCreate ? _createNote(pick.title) : (pick as PickLink).id);
+  }
+
+  /// Replace `start..end` of block `idx` with a link token to `target` and put the cursor after it.
+  void _insertLink(int idx, int start, int end, String target) {
+    _slash = null;
+    final b = note.blocks[idx];
+    // No trailing space: typing "(" right away starts the caption.
+    final link = '[[#$target]]';
+    b.text = b.text.replaceRange(start, end, link);
+    _sync((b.id, 0, 0), start + link.length);
+    _focus((b.id, 0, 0), start + link.length);
+    _changed();
+  }
+
+  /// Make a new note titled `name`, hand it to the app and return its id.
+  String _createNote(String name) {
+    final created = Note.create()..title = name;
+    // Ids come from the clock: bump past any note made in the same millisecond.
+    while (created.id == note.id || widget.titles.containsKey(created.id)) {
+      created.id = (int.parse(created.id, radix: 16) + 1).toRadixString(16);
+    }
+    widget.onCreate(created);
+    return created.id;
+  }
+
+  /// Convert block `idx` into `kind`, dropping its first `strip` characters ("/query" or a markdown prefix).
+  void _applyKind(int idx, Kind kind, int strip) {
+    _slash = null;
+    final b = note.blocks[idx];
+    b.text = b.text.substring(strip);
+    b.kind = kind;
+    _prune();
+    // The block's text field (if any) is reused for table cell (0,0): clear it too.
+    _sync((b.id, 0, 0), 0);
+    if (kind.hasText) {
+      _focus((b.id, 0, 0), 0);
+    } else {
+      final after = note.subtreeEnd(idx);
+      final next = note.blocks.elementAtOrNull(after);
+      if (next == null || !next.kind.hasText || next.text.isNotEmpty) {
+        note.blocks.insert(after, note.block(Kind.text, '', b.indent));
+      }
+      _focusBlock(kind == Kind.divider ? after : idx);
+    }
+    _changed();
+  }
+
+  void _setRows(int id, List<List<String>> rows, {FieldId? typing}) {
+    final idx = note.indexOf(id);
+    if (idx < 0) return;
+    note.blocks[idx].kind = Kind.table(rows);
+    _prune();
+    _changed(typing: typing);
+  }
+
+  void _onCellChanged(FieldId field, List<List<String>> rows) {
+    final (id, r, c) = field;
+    final next = [for (final row in rows) [...row]];
+    next[r][c] = _field(field).controller.raw;
+    _setRows(id, next, typing: field);
+  }
+
+  void _onCellKey(FieldId field, List<List<String>> rows, FieldKey key) {
+    final (id, r, c) = field;
+    final idx = note.indexOf(id);
+    if (idx < 0) return;
+    final cols = rows[0].length;
+    switch (key) {
+      case FieldKey.tab when c + 1 < cols:
+        _focus((id, r, c + 1), 0);
+      case FieldKey.tab:
+        if (r + 1 == rows.length) _setRows(id, [...rows, List.filled(cols, '')]);
+        _focus((id, r + 1, 0), 0);
+      case FieldKey.shiftTab when c > 0:
+        _focus((id, r, c - 1), 0);
+      case FieldKey.shiftTab when r > 0:
+        _focus((id, r - 1, cols - 1), 0);
+      case FieldKey.enter || FieldKey.down when r + 1 < rows.length:
+        _focus((id, r + 1, c), 0);
+      case FieldKey.enter || FieldKey.down:
+        _moveFocus(idx, forward: true);
+      case FieldKey.up when r > 0:
+        _focus((id, r - 1, c), 0);
+      case FieldKey.up:
+        _moveFocus(idx, forward: false);
+      default:
+    }
+  }
+
+  /// Title and table cells stay single-line: multi-line paste is joined with spaces.
+  void _pasteFlat(FieldId field, List<String> lines, VoidCallback onChanged) {
+    final c = _field(field).controller;
+    final (cursor, text) = (c.rawCursor, lines.join(' '));
+    c.setRaw(c.raw.replaceRange(cursor, cursor, text), cursor + text.length);
+    onChanged();
+  }
+
+  void _setKind(int id, Kind kind) {
+    final idx = note.indexOf(id);
+    if (idx < 0) return;
+    note.blocks[idx].kind = kind;
+    _changed();
+  }
+
+  void _deleteBlock(int id) {
+    note.blocks.removeWhere((b) => b.id == id);
+    _prune();
+    _changed();
+  }
+
+  void _moveBlock(int id, int? before) {
+    note.moveBlock(id, before);
+    _changed();
+  }
+
+  /// Click below the last block: focus a trailing empty paragraph, creating it if needed.
+  void _appendTextBlock() {
+    final last = note.blocks.lastOrNull;
+    if (last == null || last.kind != Kind.text || last.text.isNotEmpty || last.indent > 0) {
+      note.blocks.add(note.block(Kind.text, '', 0));
+      _changed();
+    }
+    _focusBlock(note.blocks.length - 1);
+  }
+
+  // ---- Rendering
+
+  Widget _input(
+    FieldId id,
+    TextStyle style, {
+    String? placeholder,
+    bool always = false,
+    required VoidCallback onChanged,
+    required void Function(FieldKey) onKey,
+    void Function(List<String>)? onPaste,
+  }) {
+    final field = _field(id);
+    field.controller
+      ..titles = widget.titles
+      ..onOpen = widget.onOpen;
+    return BlockField(
+      field: field,
+      style: style,
+      placeholder: placeholder,
+      alwaysPlaceholder: always,
+      onChanged: onChanged,
+      onKey: onKey,
+      onPaste: onPaste ?? (lines) => _pasteFlat(id, lines, onChanged),
+    );
+  }
+
+  /// A block with its hover drag handle; dropping a block on it moves that block above it.
+  Widget _block(int idx) {
+    final b = note.blocks[idx];
+    final (body, top, lineHeight) = _blockBody(idx);
+    final label = switch (b.kind.type) {
+      KindType.table => 'Tabla',
+      KindType.divider => 'Divisor',
+      _ when b.text.isEmpty => 'Bloque vacío',
+      _ => String.fromCharCodes(expand(b.text, (id) => widget.titles[id]).runes.take(60)),
+    };
+    return DragTarget<int>(
+      key: ValueKey(b.id),
+      onAcceptWithDetails: (d) => _moveBlock(d.data, b.id),
+      builder: (context, dragged, _) => Hover(
+        builder: (hovered) => Stack(children: [
+          Padding(padding: EdgeInsets.only(left: _gutter + b.indent * _indent), child: body),
+          Positioned(
+            left: b.indent * _indent,
+            top: top,
+            child: Draggable<int>(
+              data: b.id,
+              dragAnchorStrategy: pointerDragAnchorStrategy,
+              feedback: _ghost(label),
+              child: Semantics(
+                label: 'Mover bloque',
+                child: Hover(
+                  cursor: SystemMouseCursors.grab,
+                  builder: (onHandle) => Container(
+                    width: _gutter,
+                    height: lineHeight,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: onHandle ? theme.hover : null,
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Opacity(
+                      opacity: hovered ? 1 : 0,
+                      child: Text('⋮⋮', style: theme.text(12, color: theme.tertiary)),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (dragged.isNotEmpty) _dropMarker,
+        ]),
+      ),
+    );
+  }
+
+  static const _dropMarker =
+      Positioned(left: _gutter, right: 0, top: 0, height: 2, child: ColoredBox(color: theme.accent));
+
+  Widget _ghost(String label) => Opacity(
+        opacity: 0.9,
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 320),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: theme.surface,
+            border: Border.all(color: theme.border),
+            borderRadius: BorderRadius.circular(6),
+            boxShadow: theme.shadowLg,
+          ),
+          child: DefaultTextStyle(style: theme.text(13), child: Text(label)),
+        ),
+      );
+
+  /// The block's body, plus the top offset and height of its first line (where the drag handle goes).
+  (Widget, double, double) _blockBody(int idx) {
+    final b = note.blocks[idx];
+    final kind = b.kind;
+    if (kind.type == KindType.table) {
+      // +1 for the grid's top border.
+      return (_table(b.id, kind.rows), _tablePy + 1, _cellPy * 2 + _cellLh);
+    }
+    if (kind == Kind.divider) {
+      const line = Padding(
+        padding: EdgeInsets.symmetric(vertical: 10),
+        child: SizedBox(height: 1, width: double.infinity, child: ColoredBox(color: theme.hairline)),
+      );
+      return (line, 0, 21);
+    }
+
+    var (size, lh, weight, padTop) = (14.0, 24.0, FontWeight.w400, 1.0);
+    if (kind.type == KindType.heading) {
+      (size, lh, padTop) = const [(18.0, 26.0, 14.0), (16.0, 24.0, 12.0), (15.0, 22.0, 8.0), (14.0, 22.0, 6.0)][kind.level.clamp(1, 4) - 1];
+      weight = FontWeight.w600;
+    }
+    final (placeholder, always) = switch (kind.type) {
+      KindType.heading => ('Título ${kind.level}', true),
+      KindType.bullet || KindType.numbered => ('Lista', false),
+      KindType.todo => ('Tarea', true),
+      KindType.toggle => ('Desplegable', true),
+      KindType.quote => ('Cita', false),
+      _ => ("Escribe '/' para ver los bloques", false),
+    };
+    var style = theme.text(size, line: lh, weight: weight);
+    if (kind.checked) style = style.copyWith(color: theme.tertiary, decoration: TextDecoration.lineThrough);
+    final field = _input(
+      (b.id, 0, 0),
+      style,
+      placeholder: placeholder,
+      always: always,
+      onChanged: () => _onTextChanged(b.id),
+      onKey: (k) => _onTextKey(b.id, k),
+      onPaste: (lines) => _onTextPaste(b.id, lines),
+    );
+
+    // Marker column, vertically centered on the first line.
+    Widget marked(Widget marker) => Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          SizedBox(width: _indent, height: lh, child: Center(child: marker)),
+          Expanded(child: field),
+        ]);
+    Widget glyph(String s) => Text(s, softWrap: false, overflow: TextOverflow.visible, style: theme.text(14, color: theme.secondary));
+
+    // Callout and quote boxes push the first line down by their margin (+ padding).
+    var inset = 0.0;
+    final Widget body;
+    switch (kind.type) {
+      case KindType.bullet:
+        body = marked(glyph(const ['•', '◦', '▪'][b.indent % 3]));
+      case KindType.numbered:
+        body = marked(glyph('${note.numberFor(idx)}.'));
+      case KindType.todo:
+        body = marked(Semantics(
+          checked: kind.checked,
+          label: 'Tarea',
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            child: GestureDetector(
+              onTap: () => _setKind(b.id, Kind.todo(!kind.checked)),
+              child: Container(
+                width: 15,
+                height: 15,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: kind.checked ? theme.accent : theme.surface,
+                  border: Border.all(color: kind.checked ? theme.accent : theme.border),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: kind.checked ? Text('✓', style: theme.text(11, line: 13, color: theme.surface)) : null,
+              ),
+            ),
+          ),
+        ));
+      case KindType.toggle:
+        body = marked(Tap(
+          label: kind.open ? 'Plegar' : 'Desplegar',
+          width: 20,
+          height: 20,
+          radius: 5,
+          alignment: Alignment.center,
+          onTap: () => _setKind(b.id, Kind.toggle(!kind.open)),
+          child: Text(kind.open ? '▾' : '▸', style: theme.text(12, color: theme.secondary)),
+        ));
+      case KindType.callout:
+        inset = 14;
+        body = Container(
+          margin: const EdgeInsets.symmetric(vertical: 4),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(color: theme.tileNeutral, borderRadius: BorderRadius.circular(9)),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, spacing: 8, children: [
+            SizedBox(height: lh, child: Center(child: Text('💡', style: theme.text(16)))),
+            Expanded(child: field),
+          ]),
+        );
+      case KindType.quote:
+        inset = 2;
+        body = Container(
+          margin: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.only(left: 12),
+          decoration: const BoxDecoration(border: Border(left: BorderSide(color: theme.ink, width: 3))),
+          child: field,
+        );
+      default:
+        body = field;
+    }
+    final open = _slash?.id == b.id && _field((b.id, 0, 0)).focus.hasFocus;
+    return (
+      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        SizedBox(height: padTop),
+        body,
+        if (open) Popup(child: _slashMenu(idx)),
+      ]),
+      padTop + inset,
+      lh,
+    );
+  }
+
+  Widget _slashMenu(int idx) => SlashMenu(
+        title: _slash!.at == null ? 'Bloques' : 'Notas',
+        items: _menu(idx),
+        selected: _slash!.selected,
+        onPick: (pick) => _pick(idx, pick),
+      );
+
+  Widget _table(int id, List<List<String>> rows) {
+    final cols = rows[0].length;
+    Widget cell(int r, int c) {
+      final field = (id, r, c);
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: _cellPy),
+        child: _input(
+          field,
+          theme.text(14, line: _cellLh, weight: r == 0 ? FontWeight.w500 : FontWeight.w400),
+          onChanged: () => _onCellChanged(field, rows),
+          onKey: (k) => _onCellKey(field, rows, k),
+        ),
+      );
+    }
+
+    Widget button(String label, VoidCallback onTap, {bool danger = false}) => Tap(
+          height: 24,
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          hoverColor: danger ? theme.dangerSoft : theme.hover,
+          onTap: onTap,
+          child: Center(
+            widthFactor: 1,
+            child: Text(label, style: theme.text(12, color: danger ? theme.danger : theme.secondary)),
+          ),
+        );
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: _tablePy),
+      child: Hover(
+        builder: (hovered) => Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 4, children: [
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Table(
+                defaultColumnWidth: const FixedColumnWidth(160),
+                border: TableBorder.all(color: theme.hairline, borderRadius: BorderRadius.circular(6)),
+                children: [
+                  for (var r = 0; r < rows.length; r++)
+                    TableRow(
+                      decoration: r == 0 ? const BoxDecoration(color: theme.tableHeader) : null,
+                      children: [for (var c = 0; c < cols; c++) cell(r, c)],
+                    ),
+                ],
+              ),
+            ),
+          ),
+          Opacity(
+            opacity: hovered ? 1 : 0,
+            child: Wrap(spacing: 2, children: [
+              button('+ Fila', () => _setRows(id, [...rows, List.filled(cols, '')])),
+              button('+ Columna', () => _setRows(id, [for (final r in rows) [...r, '']])),
+              if (rows.length > 1) button('− Fila', () => _setRows(id, rows.sublist(0, rows.length - 1))),
+              if (cols > 1) button('− Columna', () => _setRows(id, [for (final r in rows) r.sublist(0, cols - 1)])),
+              button('Eliminar tabla', () => _deleteBlock(id), danger: true),
+            ]),
+          ),
+        ]),
+      ),
+    );
+  }
+
+  /// "Relaciones entrantes": links other notes point at this one, each opening its source.
+  Widget _incoming() => Container(
+        margin: const EdgeInsets.only(left: _gutter, top: 24),
+        padding: const EdgeInsets.only(top: 12),
+        decoration: const BoxDecoration(border: Border(top: BorderSide(color: theme.hairline))),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, spacing: 2, children: [
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text('Relaciones entrantes', style: theme.text(11, weight: FontWeight.w600, color: theme.tertiary)),
+          ),
+          for (final link in widget.incoming)
+            Tap(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+              onTap: () => widget.onOpen(link.id),
+              child: Text.rich(TextSpan(children: [
+                TextSpan(text: '← ${link.title}', style: theme.text(13, line: 21, color: theme.accent)),
+                if (link.caption.isNotEmpty)
+                  TextSpan(text: '  — ${link.caption}', style: theme.text(13, line: 21, color: theme.secondary)),
+              ])),
+            ),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+        child: Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 760),
+            padding: const EdgeInsets.fromLTRB(56 - _gutter, 56, 56, 0),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+              Padding(
+                padding: const EdgeInsets.only(left: _gutter, bottom: 16),
+                child: _input(
+                  titleField,
+                  theme.text(20, line: 28, weight: FontWeight.w600),
+                  placeholder: 'Sin título',
+                  always: true,
+                  onChanged: () {
+                    note.title = _field(titleField).controller.raw;
+                    _changed(typing: titleField);
+                  },
+                  onKey: _onTitleKey,
+                ),
+              ),
+              for (final i in note.visible()) _block(i),
+              if (widget.incoming.isNotEmpty) _incoming(),
+              DragTarget<int>(
+                onAcceptWithDetails: (d) => _moveBlock(d.data, null),
+                builder: (context, dragged, _) => MouseRegion(
+                  cursor: SystemMouseCursors.text,
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _appendTextBlock,
+                    child: SizedBox(height: 160, child: Stack(children: [if (dragged.isNotEmpty) _dropMarker])),
+                  ),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      );
+}
+
+/// The floating list of blocks or notes under the block being edited.
+class SlashMenu extends StatefulWidget {
+  final String title;
+  final List<MenuItem> items;
+  final int selected;
+  final void Function(Pick pick) onPick;
+  const SlashMenu({super.key, required this.title, required this.items, required this.selected, required this.onPick});
+
+  @override
+  State<SlashMenu> createState() => _SlashMenuState();
+}
+
+class _SlashMenuState extends State<SlashMenu> {
+  static const _header = 24.0, _row = 32.0, _pad = 5.0;
+  final _scroll = ScrollController();
+
+  @override
+  void didUpdateWidget(SlashMenu old) {
+    super.didUpdateWidget(old);
+    // Keep the selected row in view.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scroll.hasClients) return;
+      final p = _scroll.position;
+      final top = widget.selected == 0 ? 0.0 : _pad + _header + widget.selected * _row;
+      final bottom = _pad * 2 + _header + (widget.selected + 1) * _row - p.viewportDimension;
+      final to = p.pixels > top ? top : (p.pixels < bottom ? bottom : p.pixels);
+      if (to != p.pixels) p.jumpTo(to.clamp(0, p.maxScrollExtent));
+    });
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MenuBox(
+        width: 260,
+        maxHeight: 320,
+        child: SingleChildScrollView(
+          controller: _scroll,
+          padding: const EdgeInsets.all(_pad),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            Container(
+              height: _header,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              alignment: Alignment.centerLeft,
+              child: Text(widget.title, style: theme.text(11, weight: FontWeight.w600, color: theme.tertiary)),
+            ),
+            if (widget.items.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                child: Text('Sin resultados', style: theme.text(13, color: theme.secondary)),
+              ),
+            for (final (i, item) in widget.items.indexed)
+              Tap(
+                height: _row,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                color: i == widget.selected ? theme.hover : null,
+                onTap: () => widget.onPick(item.pick),
+                child: Row(spacing: 8, children: [
+                  Container(
+                    width: 22,
+                    height: 22,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: theme.surface,
+                      border: Border.all(color: theme.hairline),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(item.icon, style: theme.text(11, color: theme.secondary)),
+                  ),
+                  Expanded(child: Text(item.label, maxLines: 1, overflow: TextOverflow.ellipsis, style: theme.text(13))),
+                ]),
+              ),
+          ]),
+        ),
+      );
+}

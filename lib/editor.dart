@@ -1,3 +1,6 @@
+import 'dart:math';
+
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'block_field.dart';
@@ -13,6 +16,16 @@ const _indent = 24.0;
 
 /// Room left of the blocks for the drag handle.
 const _gutter = 20.0;
+
+/// Canvas: where boxes start from the left, and the free space past the last one.
+const _origin = 12.0;
+const _margin = 240.0;
+
+/// Boxes: height of the strips to move it and to add below, width of the resize edge, and the width
+/// of one made by a click.
+const _strip = 12.0;
+const _edge = 8.0;
+const _boxWidth = 360.0;
 
 /// Table spacing, shared with the drag handle so it centers on the header row.
 const _tablePy = 6.0;
@@ -189,6 +202,14 @@ class NoteEditorState extends State<NoteEditor> {
   /// Last field typed in and when, to group keystrokes.
   (FieldId, int)? _lastTyping;
 
+  /// The box being moved or resized as it was, and where the drag started.
+  (Box, Offset)? _drag;
+
+  /// The area box positions are relative to.
+  final _boxesKey = GlobalKey();
+  final _horizontal = ScrollController();
+  final _vertical = ScrollController();
+
   @override
   void initState() {
     super.initState();
@@ -201,6 +222,8 @@ class NoteEditorState extends State<NoteEditor> {
     for (final f in _fields.values) {
       f.dispose();
     }
+    _horizontal.dispose();
+    _vertical.dispose();
     super.dispose();
   }
 
@@ -208,9 +231,15 @@ class NoteEditorState extends State<NoteEditor> {
 
   FieldState _field(FieldId id) => _fields.putIfAbsent(id, () {
         final f = FieldState(textOf(note, id));
-        // The menu only shows while its field has focus.
         f.focus.addListener(() {
-          if (_slash != null && mounted) setState(() {});
+          if (!mounted) return;
+          // A box left empty goes away. Not an edit by itself: the next one saves it.
+          if (f.focus.hasFocus) {
+            note.dropEmptyBoxes(keep: note.blocks.where((b) => b.id == id.$1).firstOrNull?.box);
+            _prune();
+          }
+          // The menu only shows while its field has focus.
+          setState(() {});
         });
         return f;
       });
@@ -256,12 +285,12 @@ class NoteEditorState extends State<NoteEditor> {
     }
   }
 
-  /// Focus the next/previous visible block that can take it (dividers can't), or the title.
+  /// Focus the next/previous visible block of the box that can take it (dividers can't), or the title.
   void _moveFocus(int idx, {required bool forward}) {
     final visible = note.visible();
     final pos = visible.indexOf(idx);
     final candidates = forward ? visible.skip(pos + 1) : visible.take(pos).toList().reversed;
-    final next = candidates.where((i) => note.blocks[i].kind != Kind.divider).firstOrNull;
+    final next = candidates.where((i) => note.blocks[i].box == note.blocks[idx].box && note.blocks[i].kind != Kind.divider).firstOrNull;
     if (next != null) {
       _focusBlock(next, fromBelow: !forward);
     } else if (!forward) {
@@ -273,6 +302,7 @@ class NoteEditorState extends State<NoteEditor> {
 
   /// Record and publish the edit just made to `note`; `typing` is the field being typed in, if any.
   void _changed({FieldId? typing}) {
+    note.boxes.removeWhere((x) => !note.blocks.any((b) => b.box == x.id));
     setState(() {});
     if (note.sameAs(_saved)) return;
     final now = nowMillis();
@@ -320,7 +350,8 @@ class NoteEditorState extends State<NoteEditor> {
   void _onTitleKey(FieldKey key) {
     if (key != FieldKey.enter && key != FieldKey.down) return;
     if (note.blocks.isEmpty) {
-      _appendTextBlock();
+      if (note.boxes.isEmpty) note.boxes.add(Box.first);
+      _appendTextBlock(note.boxes.first.id);
     } else {
       _focusBlock(0);
     }
@@ -487,8 +518,8 @@ class NoteEditorState extends State<NoteEditor> {
     } else {
       final after = note.subtreeEnd(idx);
       final next = note.blocks.elementAtOrNull(after);
-      if (next == null || !next.kind.hasText || next.text.isNotEmpty) {
-        note.blocks.insert(after, note.block(Kind.text, '', b.indent));
+      if (next == null || next.box != b.box || !next.kind.hasText || next.text.isNotEmpty) {
+        note.blocks.insert(after, note.block(Kind.text, '', b.indent, box: b.box));
       }
       _focusBlock(kind == Kind.divider ? after : idx);
     }
@@ -558,19 +589,35 @@ class NoteEditorState extends State<NoteEditor> {
     _changed();
   }
 
-  void _moveBlock(int id, int? before) {
-    note.moveBlock(id, before);
+  void _moveBlock(int id, int? before, {int? box}) {
+    note.moveBlock(id, before, box: box);
     _changed();
   }
 
-  /// Click below the last block: focus a trailing empty paragraph, creating it if needed.
-  void _appendTextBlock() {
-    final last = note.blocks.lastOrNull;
+  /// Focus a trailing empty paragraph in `box`, creating it if needed.
+  void _appendTextBlock(int box) {
+    final last = note.blocks.where((b) => b.box == box).lastOrNull;
     if (last == null || last.kind != Kind.text || last.text.isNotEmpty || last.indent > 0) {
-      note.blocks.add(note.block(Kind.text, '', 0));
+      note.blocks.insert(note.boxEnd(box), note.block(Kind.text, '', 0, box: box));
       _changed();
     }
-    _focusBlock(note.blocks.length - 1);
+    _focusBlock(note.boxEnd(box) - 1);
+  }
+
+  /// Add a box whose first line of text is at this point of the window; the caller fills it.
+  int _addBox(Offset global) {
+    final p = (_boxesKey.currentContext!.findRenderObject()! as RenderBox).globalToLocal(global);
+    return note.addBox(max(0, p.dx - _gutter), max(0, p.dy - _strip * 2), _boxWidth);
+  }
+
+  /// Click on the empty canvas: write there. Nothing is saved until something is typed.
+  void _writeAt(Offset global) {
+    note.dropEmptyBoxes();
+    _prune();
+    final block = note.block(Kind.text, '', 0, box: _addBox(global));
+    note.blocks.add(block);
+    _focus((block.id, 0, 0), 0);
+    setState(() {});
   }
 
   // ---- Rendering
@@ -621,7 +668,7 @@ class NoteEditorState extends State<NoteEditor> {
             child: Draggable<int>(
               data: b.id,
               dragAnchorStrategy: pointerDragAnchorStrategy,
-              feedback: _ghost(label),
+              feedback: dragGhost(label),
               child: Semantics(
                 label: 'Mover bloque',
                 child: Hover(
@@ -651,21 +698,6 @@ class NoteEditorState extends State<NoteEditor> {
 
   static const _dropMarker =
       Positioned(left: _gutter, right: 0, top: 0, height: 2, child: ColoredBox(color: theme.accent));
-
-  Widget _ghost(String label) => Opacity(
-        opacity: 0.9,
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 320),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          decoration: BoxDecoration(
-            color: theme.surface,
-            border: Border.all(color: theme.border),
-            borderRadius: BorderRadius.circular(6),
-            boxShadow: theme.shadowLg,
-          ),
-          child: DefaultTextStyle(style: theme.text(13), child: Text(label)),
-        ),
-      );
 
   /// The block's body, plus the top offset and height of its first line (where the drag handle goes).
   (Widget, double, double) _blockBody(int idx) {
@@ -790,7 +822,7 @@ class NoteEditorState extends State<NoteEditor> {
   }
 
   Widget _slashMenu(int idx) => SlashMenu(
-        title: _slash!.at == null ? 'Bloques' : 'Notas',
+        title: _slash!.at == null ? 'Bloques' : 'Páginas',
         items: _menu(idx),
         selected: _slash!.selected,
         onPick: (pick) => _pick(idx, pick),
@@ -882,15 +914,127 @@ class NoteEditorState extends State<NoteEditor> {
         ]),
       );
 
-  @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-        child: Center(
+  /// Part of a box that changes it when dragged; the whole drag is one edit.
+  Widget _dragHandle(Box box, String label, MouseCursor cursor, Box Function(Box start, Offset by) change, Widget child) {
+    void end() {
+      _drag = null;
+      _changed();
+    }
+
+    return Semantics(
+      label: label,
+      child: MouseRegion(
+        cursor: cursor,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          // Not the trackpad: two fingers here scroll the canvas.
+          supportedDevices: const {PointerDeviceKind.mouse, PointerDeviceKind.touch, PointerDeviceKind.stylus},
+          dragStartBehavior: DragStartBehavior.down,
+          onPanStart: (d) => _drag = (box, d.globalPosition),
+          onPanUpdate: (d) {
+            final (start, from) = _drag!;
+            final i = note.boxes.indexWhere((x) => x.id == box.id);
+            if (i >= 0) setState(() => note.boxes[i] = change(start, d.globalPosition - from));
+          },
+          onPanEnd: (_) => end(),
+          child: child,
+        ),
+      ),
+    );
+  }
+
+  Widget _box(Box box, List<int> visible) => Padding(
+        key: ValueKey(box.id),
+        padding: EdgeInsets.only(left: box.x, top: box.y),
+        child: SizedBox(
+          width: box.w,
+          child: DragTarget<int>(
+            onAcceptWithDetails: (d) => _moveBlock(d.data, null, box: box.id),
+            // Clicks between the blocks must not reach the canvas.
+            builder: (context, dragged, _) => GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onTap: () {},
+              child: Hover(
+                builder: (hovered) => Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: hovered ? theme.hairline : Colors.transparent),
+                    borderRadius: BorderRadius.circular(7),
+                  ),
+                  child: Stack(children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: _edge),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                        const SizedBox(height: _strip),
+                        for (final i in visible)
+                          if (note.blocks[i].box == box.id) _block(i),
+                        MouseRegion(
+                          cursor: SystemMouseCursors.text,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => _appendTextBlock(box.id),
+                            child: SizedBox(
+                              height: _strip,
+                              child: Stack(children: [if (dragged.isNotEmpty) _dropMarker]),
+                            ),
+                          ),
+                        ),
+                      ]),
+                    ),
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      top: 0,
+                      height: _strip,
+                      child: _dragHandle(
+                        box,
+                        'Mover caja',
+                        SystemMouseCursors.move,
+                        (b, by) => b.copyWith(x: max(0, b.x + by.dx), y: max(0, b.y + by.dy)),
+                        ColoredBox(color: hovered ? theme.hover : Colors.transparent),
+                      ),
+                    ),
+                    Positioned(
+                      right: 0,
+                      top: _strip,
+                      bottom: 0,
+                      width: _edge,
+                      child: _dragHandle(
+                        box,
+                        'Cambiar ancho',
+                        SystemMouseCursors.resizeLeftRight,
+                        (b, by) => b.copyWith(w: max(Box.minWidth, b.w + by.dx)),
+                        const SizedBox.expand(),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+  /// Everything on the page. Clicking or dropping a block on an empty spot makes a box there.
+  Widget _canvas(double minHeight) {
+    final visible = note.visible();
+    return DragTarget<int>(
+      onAcceptWithDetails: (d) => _moveBlock(d.data, null, box: _addBox(d.offset)),
+      builder: (context, _, _) => MouseRegion(
+        cursor: SystemMouseCursors.text,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTapUp: (d) => _writeAt(d.globalPosition),
           child: Container(
-            constraints: const BoxConstraints(maxWidth: 760),
-            padding: const EdgeInsets.fromLTRB(56 - _gutter, 56, 56, 0),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-              Padding(
-                padding: const EdgeInsets.only(left: _gutter, bottom: 16),
+            constraints: BoxConstraints(minHeight: minHeight),
+            alignment: Alignment.topLeft,
+            padding: const EdgeInsets.fromLTRB(_origin, 28, 0, _margin),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Container(
+                width: Box.first.w,
+                // +1 for the border of the boxes, whose text it lines up with.
+                padding: const EdgeInsets.only(left: _gutter + 1, bottom: 4),
                 child: _input(
                   titleField,
                   theme.text(20, line: 28, weight: FontWeight.w600),
@@ -903,23 +1047,47 @@ class NoteEditorState extends State<NoteEditor> {
                   onKey: _onTitleKey,
                 ),
               ),
-              for (final i in note.visible()) _block(i),
-              if (widget.incoming.isNotEmpty) _incoming(),
-              DragTarget<int>(
-                onAcceptWithDetails: (d) => _moveBlock(d.data, null),
-                builder: (context, dragged, _) => MouseRegion(
-                  cursor: SystemMouseCursors.text,
-                  child: GestureDetector(
-                    behavior: HitTestBehavior.opaque,
-                    onTap: _appendTextBlock,
-                    child: SizedBox(height: 160, child: Stack(children: [if (dragged.isNotEmpty) _dropMarker])),
-                  ),
-                ),
-              ),
+              // Not positioned, so the canvas grows with them.
+              Stack(key: _boxesKey, children: [for (final b in note.boxes) _box(b, visible)]),
+              if (widget.incoming.isNotEmpty) SizedBox(width: Box.first.w, child: _incoming()),
             ]),
           ),
         ),
-      );
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (context, view) {
+        final right = note.boxes.fold(Box.first.w, (m, b) => max(m, b.x + b.w));
+        // The two-dimensional scrollable brings no scrollbars of its own.
+        return Scrollbar(
+          controller: _vertical,
+          child: Scrollbar(
+            controller: _horizontal,
+            child: TwoDimensionalScrollable(
+              horizontalDetails: ScrollableDetails.horizontal(controller: _horizontal),
+              verticalDetails: ScrollableDetails.vertical(controller: _vertical),
+              diagonalDragBehavior: DiagonalDragBehavior.free,
+              viewportBuilder: (context, vertical, horizontal) => Viewport(
+                axisDirection: AxisDirection.right,
+                offset: horizontal,
+                slivers: [
+                  SliverToBoxAdapter(
+                    child: SizedBox(
+                      width: max(view.maxWidth, _origin + right + _margin),
+                      child: Viewport(
+                        offset: vertical,
+                        slivers: [SliverToBoxAdapter(child: _canvas(view.maxHeight))],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      });
 }
 
 /// The floating list of blocks or notes under the block being edited.

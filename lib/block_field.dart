@@ -124,7 +124,7 @@ class _LinkLabelState extends State<_LinkLabel> {
             if (HardwareKeyboard.instance.isMetaPressed) widget.onOpen();
           },
           child: Text(
-            widget.title ?? 'Nota eliminada',
+            widget.title ?? 'Página eliminada',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: widget.style.copyWith(

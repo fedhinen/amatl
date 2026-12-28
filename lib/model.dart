@@ -106,23 +106,61 @@ class Kind {
   String toString() => 'Kind(${toJson()})';
 }
 
+/// A container of blocks placed on the page's canvas; its height follows its content.
+@immutable
+class Box {
+  final int id;
+
+  /// From the canvas origin, just below the title. Never negative.
+  final double x, y;
+  final double w;
+  const Box(this.id, this.x, this.y, this.w);
+
+  static const minWidth = 120.0;
+
+  /// The one a page starts with, and the only one of files from before boxes existed.
+  static const first = Box(0, 0, 0, 668);
+
+  /// Bad numbers must not make the whole file count as damaged.
+  Box.fromJson(Map<String, dynamic> j)
+      : this(j['id'] as int, _size(j['x'], 0, 0), _size(j['y'], 0, 0), _size(j['w'], minWidth, first.w));
+
+  static double _size(Object? json, double min, double fallback) =>
+      json is num && json.isFinite ? json.toDouble().clamp(min, double.infinity) : fallback;
+
+  Box copyWith({double? x, double? y, double? w}) => Box(id, x ?? this.x, y ?? this.y, w ?? this.w);
+
+  Map<String, dynamic> toJson() => {'id': id, 'x': x, 'y': y, 'w': w};
+
+  @override
+  bool operator ==(Object other) => other is Box && id == other.id && x == other.x && y == other.y && w == other.w;
+
+  @override
+  int get hashCode => Object.hash(id, x, y, w);
+}
+
 class Block {
   final int id;
+
+  /// Id of its [Box]. The blocks of a box are contiguous in the note.
+  int box;
   Kind kind;
   String text;
   int indent;
 
-  Block(this.id, this.kind, this.text, this.indent);
+  Block(this.id, this.kind, this.text, this.indent, {this.box = 0});
 
   Block.fromJson(Map<String, dynamic> j)
       : id = j['id'] as int,
         kind = Kind.fromJson(j['kind'] as Map<String, dynamic>),
         text = j['text'] as String? ?? '',
-        indent = j['indent'] as int? ?? 0;
+        indent = j['indent'] as int? ?? 0,
+        box = j['box'] as int? ?? 0;
 
-  Map<String, dynamic> toJson() => {'id': id, 'kind': kind.toJson(), 'text': text, 'indent': indent};
+  Map<String, dynamic> toJson() =>
+      {'id': id, 'kind': kind.toJson(), 'text': text, 'indent': indent, if (box != 0) 'box': box};
 
-  bool sameAs(Block o) => id == o.id && kind == o.kind && text == o.text && indent == o.indent;
+  bool sameAs(Block o) => id == o.id && kind == o.kind && text == o.text && indent == o.indent && box == o.box;
 }
 
 int nowMillis() => DateTime.now().millisecondsSinceEpoch;
@@ -143,7 +181,7 @@ String? captionAt(String text, int end) {
 
 /// `text` with every link token shown as its note's title.
 String expand(String text, String? Function(String id) titleOf) =>
-    text.replaceAllMapped(linkToken, (m) => titleOf(m[1]!) ?? 'Nota eliminada');
+    text.replaceAllMapped(linkToken, (m) => titleOf(m[1]!) ?? 'Página eliminada');
 
 typedef Incoming = ({String id, String title, String caption});
 
@@ -159,6 +197,38 @@ List<Incoming> incoming(List<Note> notes, String id) => [
                 caption: links.map((m) => captionAt(b.text, m.end)).nonNulls.firstOrNull ?? b.text,
               ),
     ];
+
+typedef Hit = ({Note note, String snippet});
+
+/// Lowercase and without accents. Keeps "ñ", a letter of its own.
+String _fold(String s) =>
+    s.toLowerCase().replaceAllMapped(RegExp('[áéíóúü]'), (m) => 'aeiouu'['áéíóúü'.indexOf(m[0]!)]);
+
+/// Notes with `query` in the title, then those with it only in a block or table cell. `snippet` is
+/// the text around the first match in the content, or empty.
+List<Hit> search(List<Note> notes, String query, Map<String, String> titles) {
+  final q = _fold(query.trim());
+  if (q.isEmpty) return [];
+  final (byTitle, byText) = (<Hit>[], <Hit>[]);
+  for (final n in notes) {
+    var snippet = '';
+    for (final raw in n.blocks.expand((b) => b.kind.type == KindType.table ? b.kind.rows.expand((r) => r) : [b.text])) {
+      final text = expand(raw, (id) => titles[id]);
+      final at = _fold(text).indexOf(q);
+      if (at < 0) continue;
+      // Start a word or so before the match, so it isn't cut off in a narrow row.
+      final from = at <= 12 ? 0 : text.lastIndexOf(' ', (at - 8).clamp(0, text.length)) + 1;
+      snippet = from == 0 ? text : '…${text.substring(from)}';
+      break;
+    }
+    if (_fold(n.title).contains(q)) {
+      byTitle.add((note: n, snippet: snippet));
+    } else if (snippet.isNotEmpty) {
+      byText.add((note: n, snippet: snippet));
+    }
+  }
+  return [...byTitle, ...byText];
+}
 
 final _numberedPrefix = RegExp(r'[0-9]+\. ');
 const _prefixes = {
@@ -194,13 +264,85 @@ const _prefixes = {
   return (md.$1, line.substring(md.$2));
 }
 
+/// Index in `theme.tags` of the color of blocs and sections without one.
+const graphite = 7;
+
+/// A bad color must not make the whole file count as damaged.
+int _color(Object? json) => json is int && json >= 0 && json <= graphite ? json : graphite;
+
+/// Holds pages; each page (`Note`) names its section, so moving one rewrites only that page.
+@immutable
+class Section {
+  final String id, name;
+  final int color;
+  const Section(this.id, this.name, {this.color = graphite});
+
+  Section.fromJson(Map<String, dynamic> j) : this(j['id'] as String, j['name'] as String, color: _color(j['color']));
+
+  Section copyWith({String? name, int? color}) => Section(id, name ?? this.name, color: color ?? this.color);
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'color': color};
+}
+
+/// A notebook. Always has at least one section.
+@immutable
+class Bloc {
+  final String id, name;
+  final List<Section> sections;
+  final int color;
+
+  /// Its sections are hidden in the sidebar.
+  final bool closed;
+  const Bloc(this.id, this.name, this.sections, {this.color = graphite, this.closed = false});
+
+  factory Bloc.fromJson(Map<String, dynamic> j) {
+    final sections = [for (final s in j['sections'] as List) Section.fromJson(s as Map<String, dynamic>)];
+    if (sections.isEmpty) throw const FormatException('bloc sin secciones');
+    return Bloc(j['id'] as String, j['name'] as String, sections,
+        color: _color(j['color']), closed: j['closed'] == true);
+  }
+
+  Bloc copyWith({String? name, List<Section>? sections, int? color, bool? closed}) =>
+      Bloc(id, name ?? this.name, sections ?? this.sections,
+          color: color ?? this.color, closed: closed ?? this.closed);
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'color': color,
+        'closed': closed,
+        'sections': [for (final s in sections) s.toJson()],
+      };
+}
+
+/// A page.
 class Note {
   String id;
+
+  /// Id of its section; empty in files from before sections existed.
+  String section;
+
+  /// Id of the page this one is a subpage of, or empty. A subpage has no subpages.
+  String parent;
+
+  /// Place among its siblings, highest first. Files from before it existed use `updatedAt`.
+  int order;
   String title;
   int updatedAt;
   List<Block> blocks;
+  List<Box> boxes;
 
-  Note({required this.id, this.title = '', this.updatedAt = 0, required this.blocks});
+  Note({
+    required this.id,
+    this.section = '',
+    this.parent = '',
+    int? order,
+    this.title = '',
+    this.updatedAt = 0,
+    required this.blocks,
+    List<Box>? boxes,
+  })  : order = order ?? updatedAt,
+        boxes = boxes ?? [Box.first];
 
   factory Note.create() {
     final now = nowMillis();
@@ -209,20 +351,51 @@ class Note {
 
   Note.fromJson(Map<String, dynamic> j)
       : id = j['id'] as String,
+        section = j['section'] as String? ?? '',
+        parent = j['parent'] as String? ?? '',
+        order = j['order'] as int? ?? j['updated_at'] as int,
         title = j['title'] as String,
         updatedAt = j['updated_at'] as int,
-        blocks = [for (final b in j['blocks'] as List) Block.fromJson(b as Map<String, dynamic>)];
+        blocks = [for (final b in j['blocks'] as List) Block.fromJson(b as Map<String, dynamic>)],
+        boxes = [
+          if (j['boxes'] case final List boxes)
+            for (final b in boxes) Box.fromJson(b as Map<String, dynamic>)
+          else
+            Box.first,
+        ] {
+    // Text in a box that isn't listed must still show.
+    for (final b in blocks) {
+      if (!boxes.any((x) => x.id == b.box)) boxes.add(Box(b.box, 0, 0, Box.first.w));
+    }
+  }
 
-  Map<String, dynamic> toJson() =>
-      {'id': id, 'title': title, 'updated_at': updatedAt, 'blocks': [for (final b in blocks) b.toJson()]};
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        if (section.isNotEmpty) 'section': section,
+        if (parent.isNotEmpty) 'parent': parent,
+        'order': order,
+        'title': title,
+        'updated_at': updatedAt,
+        'blocks': [for (final b in blocks) b.toJson()],
+        if (!listEquals(boxes, const [Box.first])) 'boxes': [for (final b in boxes) b.toJson()],
+      };
 
   Note clone() => Note(
-      id: id, title: title, updatedAt: updatedAt, blocks: [for (final b in blocks) Block(b.id, b.kind, b.text, b.indent)]);
+      id: id,
+      section: section,
+      parent: parent,
+      order: order,
+      title: title,
+      updatedAt: updatedAt,
+      blocks: [for (final b in blocks) Block(b.id, b.kind, b.text, b.indent, box: b.box)],
+      boxes: [...boxes]);
 
+  /// Same content. Ignores section, parent and order: moving a page is not an edit to undo.
   bool sameAs(Note o) =>
       id == o.id &&
       title == o.title &&
       updatedAt == o.updatedAt &&
+      listEquals(boxes, o.boxes) &&
       blocks.length == o.blocks.length &&
       Iterable<int>.generate(blocks.length).every((i) => blocks[i].sameAs(o.blocks[i]));
 
@@ -236,15 +409,39 @@ class Note {
   }
 
   /// A new block with a free id; the caller inserts it.
-  Block block(Kind kind, String text, int indent) =>
-      Block(blocks.fold(0, (m, b) => b.id > m ? b.id : m) + 1, kind, text, indent);
+  Block block(Kind kind, String text, int indent, {int box = 0}) =>
+      Block(blocks.fold(0, (m, b) => b.id > m ? b.id : m) + 1, kind, text, indent, box: box);
+
+  /// Add an empty box and return its id.
+  int addBox(double x, double y, double w) {
+    final id = boxes.fold(-1, (m, b) => b.id > m ? b.id : m) + 1;
+    boxes.add(Box(id, x, y, w));
+    return id;
+  }
+
+  /// End (exclusive) of the blocks of `box`; the end of the note when it has none.
+  int boxEnd(int box) {
+    final last = blocks.lastIndexWhere((b) => b.box == box);
+    return last < 0 ? blocks.length : last + 1;
+  }
+
+  /// Remove the boxes that hold nothing or a lone empty paragraph, except `keep`.
+  void dropEmptyBoxes({int? keep}) {
+    boxes.removeWhere((x) {
+      if (x.id == keep) return false;
+      final own = blocks.where((b) => b.box == x.id).toList();
+      if (own.length > 1 || own.any((b) => b.kind != Kind.text || b.text.isNotEmpty)) return false;
+      blocks.removeWhere((b) => b.box == x.id);
+      return true;
+    });
+  }
 
   /// Index of the block with this id, or -1.
   int indexOf(int id) => blocks.indexWhere((b) => b.id == id);
 
   /// End (exclusive) of the block at `idx` plus every following block nested deeper than it.
   int subtreeEnd(int idx) {
-    final end = blocks.indexWhere((b) => b.indent <= blocks[idx].indent, idx + 1);
+    final end = blocks.indexWhere((b) => b.indent <= blocks[idx].indent || b.box != blocks[idx].box, idx + 1);
     return end < 0 ? blocks.length : end;
   }
 
@@ -263,6 +460,7 @@ class Note {
     final indent = blocks[idx].indent;
     var n = 1;
     for (final b in blocks.take(idx).toList().reversed) {
+      if (b.box != blocks[idx].box) break;
       if (b.indent > indent) continue;
       if (b.indent < indent || b.kind != Kind.numbered) break;
       n++;
@@ -284,7 +482,7 @@ class Note {
     }
     if (offset == 0 && b.text.isNotEmpty) {
       // Notion-style: Enter at the start pushes an empty paragraph above.
-      blocks.insert(idx, block(b.kind.continued, '', b.indent));
+      blocks.insert(idx, block(b.kind.continued, '', b.indent, box: b.box));
       return idx + 1;
     }
     var (kind, indent, at) = (b.kind.continued, b.indent, idx + 1);
@@ -296,7 +494,7 @@ class Note {
     }
     final tail = b.text.substring(offset);
     b.text = b.text.substring(0, offset);
-    blocks.insert(at, block(kind, tail, indent));
+    blocks.insert(at, block(kind, tail, indent, box: b.box));
     return at;
   }
 
@@ -315,6 +513,7 @@ class Note {
     final pos = vis.indexOf(idx);
     if (pos < 1) return null;
     final prev = blocks[vis[pos - 1]];
+    if (prev.box != b.box) return null;
     switch (prev.kind.type) {
       case KindType.divider:
         blocks.removeAt(vis[pos - 1]);
@@ -347,18 +546,18 @@ class Note {
     var last = idx;
     for (final line in lines.skip(1)) {
       final (kind, text) = _markdownLine(line) ?? (cont, line);
-      blocks.insert(++last, block(kind, text, indent));
+      blocks.insert(++last, block(kind, text, indent, box: b.box));
     }
     // A divider can't hold the cursor or the tail: continue in a paragraph after it.
-    if (blocks[last].kind == Kind.divider) blocks.insert(++last, block(Kind.text, '', indent));
+    if (blocks[last].kind == Kind.divider) blocks.insert(++last, block(Kind.text, '', indent, box: b.box));
     final cursor = blocks[last].text.length;
     blocks[last].text += tail;
     return (last, cursor);
   }
 
-  /// Move block `id` with its nested children before block `before` (or to the end), taking the
-  /// target's indent. No-op when the target is the block itself or one of its children.
-  void moveBlock(int id, int? before) {
+  /// Move block `id` with its nested children before block `before`, taking the target's box and
+  /// indent, or to the end of `box` (its own if not given). No-op when the target is the block itself or one of its children.
+  void moveBlock(int id, int? before, {int? box}) {
     final from = indexOf(id);
     if (from < 0) return;
     final end = subtreeEnd(from);
@@ -366,10 +565,12 @@ class Note {
     if (moved.any((b) => b.id == before)) return;
     blocks.removeRange(from, end);
     final target = before == null ? -1 : indexOf(before);
-    final (at, indent) = target < 0 ? (blocks.length, 0) : (target, blocks[target].indent);
+    final dest = target < 0 ? box ?? moved.first.box : blocks[target].box;
+    final (at, indent) = target < 0 ? (boxEnd(dest), 0) : (target, blocks[target].indent);
     final delta = indent - moved.first.indent;
     for (final b in moved) {
       b.indent += delta;
+      b.box = dest;
     }
     blocks.insertAll(at, moved);
   }
@@ -377,7 +578,7 @@ class Note {
   /// Tab / Shift-Tab: moves the block and its nested children together.
   void indent(int idx, {required bool deeper}) {
     final cur = blocks[idx].indent;
-    final max = idx == 0 ? 0 : blocks[idx - 1].indent + 1;
+    final max = idx == 0 || blocks[idx - 1].box != blocks[idx].box ? 0 : blocks[idx - 1].indent + 1;
     if (deeper ? cur >= max : cur == 0) return;
     for (final b in blocks.sublist(idx, subtreeEnd(idx))) {
       b.indent += deeper ? 1 : -1;

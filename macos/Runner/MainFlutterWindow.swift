@@ -9,7 +9,7 @@ class MainFlutterWindow: NSWindow {
     styleMask.insert(.fullSizeContentView)
     titlebarAppearsTransparent = true
     titleVisibility = .hidden
-    contentMinSize = NSSize(width: 760, height: 520)
+    contentMinSize = NSSize(width: 980, height: 520)
     setContentSize(NSSize(width: 1180, height: 760))
     center()
 

@@ -7,11 +7,13 @@ import 'model.dart';
 
 Directory notesDir() => Directory('${Platform.environment['HOME'] ?? ''}/Library/Application Support/amatl/notes');
 
+const _blocsFile = 'blocs.json';
+
 /// Loads every `*.json` note in `dir`, newest first. Unreadable files are skipped, never deleted.
 List<Note> loadAll(Directory dir) {
   if (!dir.existsSync()) return [];
   final notes = <Note>[];
-  for (final f in dir.listSync().whereType<File>().where((f) => f.path.endsWith('.json'))) {
+  for (final f in dir.listSync().whereType<File>().where((f) => f.path.endsWith('.json') && !f.path.endsWith('/$_blocsFile'))) {
     try {
       notes.add(Note.fromJson(jsonDecode(f.readAsStringSync()) as Map<String, dynamic>)..migrate());
     } catch (e) {
@@ -21,12 +23,35 @@ List<Note> loadAll(Directory dir) {
   return notes..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 }
 
-/// Atomic write (temp file + rename) so a crash mid-save never leaves a truncated note.
-void save(Directory dir, Note note) {
+/// What there is before the first bloc is saved. The ids are fixed because pages are saved with them.
+const defaultBlocs = [
+  Bloc('bloc', 'Mi bloc', [Section('general', 'General')]),
+];
+
+/// Never empty. A damaged file is set aside as `blocs.json.roto`, so the next save can't overwrite it.
+List<Bloc> loadBlocs(Directory dir) {
+  final file = File('${dir.path}/$_blocsFile');
+  if (!file.existsSync()) return defaultBlocs;
+  try {
+    final blocs = [for (final b in jsonDecode(file.readAsStringSync()) as List) Bloc.fromJson(b as Map<String, dynamic>)];
+    return blocs.isEmpty ? defaultBlocs : blocs;
+  } catch (e) {
+    debugPrint('amatl: no se pudo leer ${file.path}: $e');
+    file.renameSync('${file.path}.roto');
+    return defaultBlocs;
+  }
+}
+
+void saveBlocs(Directory dir, List<Bloc> blocs) => _write(dir, _blocsFile, [for (final b in blocs) b.toJson()]);
+
+void save(Directory dir, Note note) => _write(dir, '${note.id}.json', note.toJson());
+
+/// Atomic write (temp file + rename) so a crash mid-save never leaves a truncated file.
+void _write(Directory dir, String name, Object json) {
   dir.createSync(recursive: true);
-  final path = '${dir.path}/${note.id}.json';
+  final path = '${dir.path}/$name';
   File('$path.tmp')
-    ..writeAsStringSync(const JsonEncoder.withIndent('  ').convert(note.toJson()), flush: true)
+    ..writeAsStringSync(const JsonEncoder.withIndent('  ').convert(json), flush: true)
     ..renameSync(path);
 }
 

@@ -5,6 +5,7 @@ import 'package:amatl/block_field.dart';
 import 'package:amatl/editor.dart';
 import 'package:amatl/model.dart';
 import 'package:amatl/storage.dart';
+import 'package:amatl/widgets.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -66,6 +67,54 @@ Future<void> open(WidgetTester t, List<(Kind, String)> blocks) async {
   await t.pump();
   controller(t).selection = TextSelection.collapsed(offset: controller(t).text.length);
   await t.pump(kDoubleTapTimeout);
+}
+
+/// Row of a bloc, section or page.
+Finder row(String id) => find.byKey(ValueKey(id));
+
+/// Open a row's ⋯ menu and pick an entry, if given.
+Future<void> menu(WidgetTester t, String id, String? entry) async {
+  await t.tap(find.descendant(of: row(id), matching: find.text('⋯')));
+  await t.pump();
+  await t.pump();
+  if (entry == null) return;
+  await t.tap(find.descendant(of: find.byType(MenuBox), matching: find.text(entry)));
+  await t.pump();
+  await t.pump();
+}
+
+/// Drag a row onto the upper (or lower) half of another, or with null below the last row of its column.
+Future<void> drag(WidgetTester t, String from, String? to, {bool lower = false}) async {
+  final start = t.getCenter(row(from));
+  final target = to == null ? Offset(start.dx, 740) : t.getCenter(row(to)) + Offset(0, lower ? 8 : -8);
+  final mouse = await t.startGesture(start, kind: PointerDeviceKind.mouse);
+  await mouse.moveBy(const Offset(0, 5));
+  await mouse.moveTo(target);
+  await t.pump();
+  await mouse.up();
+  await t.pump();
+}
+
+/// Open the app with empty pages shown in this order. Their timestamps leave no gaps, so moves must push others down.
+Future<void> pages(WidgetTester t, List<String> ids) async {
+  for (final (i, id) in ids.indexed) {
+    save(dir, Note(id: id, title: id, updatedAt: ids.length - i, blocks: [Block(1, Kind.text, '', 0)]));
+  }
+  t.view.physicalSize = const Size(1180, 760);
+  t.view.devicePixelRatio = 1;
+  addTearDown(t.view.reset);
+  await t.pumpWidget(AmatlApp(dir: dir));
+}
+
+/// Ids in the pages column from top to bottom, subpages with a "-".
+List<String> shown(WidgetTester t) {
+  final ids = {for (final n in loadAll(dir)) n.id};
+  final rows = [
+    for (final e in find.byWidgetPredicate((w) => w is Padding && w.key is ValueKey<String>).evaluate())
+      if ((e.widget as Padding, (e.widget.key! as ValueKey<String>).value) case (final p, final id) when ids.contains(id))
+        (t.getTopLeft(find.byWidget(p)).dy, p.padding == EdgeInsets.zero ? id : '-$id'),
+  ]..sort((a, b) => a.$1.compareTo(b.$1));
+  return [for (final r in rows) r.$2];
 }
 
 void main() {
@@ -254,27 +303,436 @@ void main() {
     expect(blocks(), [(Kind.text, 'dos'), (Kind.text, 'uno')]);
   }, variant: onMac);
 
+  testWidgets('a click on the empty canvas writes there; left empty, nothing stays', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    await t.tapAt(const Offset(800, 500));
+    await t.pump(kDoubleTapTimeout);
+    await t.tapAt(const Offset(700, 400));
+    await t.pump(kDoubleTapTimeout);
+    expect(stored('a').boxes, [Box.first]);
+    expect(find.descendant(of: find.byType(NoteEditor), matching: find.byType(EditableText)), findsNWidgets(3));
+    expect(t.getRect(find.byType(EditableText).last).contains(const Offset(701, 400)), true);
+    await type(t, 'nota');
+    expect(blocks(), [(Kind.text, 'hola'), (Kind.text, 'nota')]);
+    final box = stored('a').boxes.last;
+    expect(stored('a').blocks.last.box, box.id);
+
+    await press(t, LogicalKeyboardKey.arrowUp); // not into the other box
+    expect(controller(t).raw, 'A');
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').boxes, [Box.first]);
+  }, variant: onMac);
+
+  testWidgets('boxes move and resize, one undo each', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final area = t.getRect(find.byKey(const ValueKey(0)));
+    Future<void> dragBy(Offset from, Offset by) async {
+      final mouse = await t.startGesture(from, kind: PointerDeviceKind.mouse);
+      await mouse.moveBy(by / 2);
+      await t.pump();
+      await mouse.moveBy(by / 2);
+      await mouse.up();
+      await t.pump();
+    }
+
+    await dragBy(area.topCenter + const Offset(0, 6), const Offset(100, 60));
+    expect(stored('a').boxes, const [Box(0, 100, 60, 668)]);
+    await dragBy(area.topCenter + const Offset(100, 66), const Offset(-150, 0)); // stops at the edge
+    expect(stored('a').boxes, const [Box(0, 0, 60, 668)]);
+    await dragBy(area.topRight + const Offset(-4, 80), const Offset(-200, 0));
+    expect(stored('a').boxes, const [Box(0, 0, 60, 468)]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').boxes, const [Box(0, 100, 60, 668)]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').boxes, [Box.first]);
+  }, variant: onMac);
+
+  testWidgets('a block dropped on the canvas gets its own box, and can go back', (t) async {
+    await open(t, [(Kind.text, 'uno'), (Kind.text, 'dos')]);
+    Future<void> dropAt(Offset to) async {
+      final mouse = await t.startGesture(t.getCenter(find.text('⋮⋮').last), kind: PointerDeviceKind.mouse);
+      await mouse.moveBy(const Offset(0, 10));
+      await mouse.moveTo(to);
+      await t.pump();
+      await mouse.up();
+      await t.pump();
+    }
+
+    await dropAt(const Offset(700, 400));
+    expect([for (final b in stored('a').blocks) (b.text, b.box)], [('uno', 0), ('dos', 1)]);
+    final first = t.getRect(find.byKey(const ValueKey(0)).first);
+    await dropAt(first.bottomCenter - const Offset(0, 6));
+    expect([for (final b in stored('a').blocks) (b.text, b.box)], [('uno', 0), ('dos', 0)]);
+    expect(stored('a').boxes, [Box.first]);
+  }, variant: onMac);
+
+  testWidgets('two fingers scroll the canvas diagonally, also over a box handle', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    // Reaches past the window on both sides.
+    final area = t.getRect(find.byKey(const ValueKey(0)));
+    final mouse = await t.startGesture(area.topCenter + const Offset(0, 6), kind: PointerDeviceKind.mouse);
+    await mouse.moveBy(const Offset(200, 500));
+    await mouse.up();
+    await t.pump();
+    final title = find.descendant(of: find.byType(NoteEditor), matching: find.text('A'));
+    for (final at in [const Offset(800, 300), area.topCenter + const Offset(100, 500)]) {
+      final before = t.getTopLeft(title);
+      final pad = await t.createGesture(kind: PointerDeviceKind.trackpad);
+      await pad.panZoomStart(at);
+      await pad.panZoomUpdate(at, pan: const Offset(-30, -30));
+      await pad.panZoomUpdate(at, pan: const Offset(-60, -60));
+      await pad.panZoomEnd();
+      await t.pump();
+      final moved = t.getTopLeft(title) - before;
+      expect(moved.dx, lessThan(-20));
+      expect(moved.dy, lessThan(-20));
+    }
+    expect(stored('a').boxes, const [Box(0, 200, 500, 668)]);
+  }, variant: onMac);
+
+  testWidgets('a short page scrolls sideways, and the canvas follows the cursor', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final title = find.descendant(of: find.byType(NoteEditor), matching: find.text('A'));
+    final before = t.getTopLeft(title);
+    final pad = await t.createGesture(kind: PointerDeviceKind.trackpad);
+    await pad.panZoomStart(const Offset(800, 400));
+    await pad.panZoomUpdate(const Offset(800, 400), pan: const Offset(-40, 0));
+    await pad.panZoomUpdate(const Offset(800, 400), pan: const Offset(-80, 0));
+    await pad.panZoomEnd();
+    await t.pump();
+    expect(t.getTopLeft(title).dx, lessThan(before.dx - 20));
+    expect(t.getTopLeft(title).dy, before.dy);
+
+    await t.tapAt(const Offset(1100, 740));
+    await t.pump(kDoubleTapTimeout);
+    await type(t, 'palabras que no caben');
+    for (var i = 0; i < 4; i++) {
+      await press(t, LogicalKeyboardKey.enter);
+      await type(t, 'otra');
+    }
+    await t.pumpAndSettle();
+    final render = focused(t).renderEditable;
+    final caret = render.localToGlobal(render.getLocalRectForCaret(render.selection!.extent).bottomRight);
+    expect(caret.dx, lessThan(1180));
+    expect(caret.dy, lessThan(760));
+  }, variant: onMac);
+
+  testWidgets('strokes are drawn over the text, erased whole, and undone one by one', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    Future<void> tool(String label) async {
+      await t.tap(find.bySemanticsLabel(label));
+      await t.pump();
+    }
+
+    Future<void> draw(Offset from, Offset to, [PointerDeviceKind kind = PointerDeviceKind.mouse]) async {
+      final pen = await t.startGesture(from, kind: kind);
+      await pen.moveTo((from + to) / 2);
+      await pen.moveTo(to);
+      await pen.up();
+      await t.pump();
+    }
+
+    final box = t.getRect(find.byKey(const ValueKey(0)));
+    await tool('Trazo sólido');
+    await draw(box.topLeft + const Offset(50, 6), box.topLeft + const Offset(250, 6)); // over the move strip
+    await tool('Trazo punteado');
+    await tool('Verde');
+    await draw(const Offset(600, 400), const Offset(800, 400), PointerDeviceKind.stylus);
+    await t.tapAt(const Offset(600, 500), kind: PointerDeviceKind.mouse);
+    await t.pump();
+    await draw(const Offset(600, 300), const Offset(800, 300), PointerDeviceKind.touch); // a palm: scrolls
+    await t.pumpAndSettle();
+    expect([for (final s in stored('a').strokes) (s.color, s.dotted, s.points.length)],
+        [(graphite, false, 3), (6, true, 3), (6, true, 1)]);
+    expect(stored('a').strokes.first.points, const [Offset(50, 6), Offset(150, 6), Offset(250, 6)]);
+    expect(stored('a').boxes, [Box.first]);
+    expect(t.stateList<EditableTextState>(find.byType(EditableText)).any((s) => s.widget.focusNode.hasFocus), false);
+
+    // Fast across the second one: no event falls on it.
+    await tool('Borrar trazos');
+    await draw(const Offset(700, 340), const Offset(700, 470));
+    expect([for (final s in stored('a').strokes) s.points.length], [3, 1]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').strokes.length, 3);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').strokes.length, 2);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true, shift: true);
+    expect(stored('a').strokes.length, 3);
+
+    final title = find.descendant(of: find.byType(NoteEditor), matching: find.text('A'));
+    final before = t.getTopLeft(title).dx;
+    final pad = await t.createGesture(kind: PointerDeviceKind.trackpad);
+    await pad.panZoomStart(const Offset(800, 400));
+    await pad.panZoomUpdate(const Offset(800, 400), pan: const Offset(-40, 0));
+    await pad.panZoomUpdate(const Offset(800, 400), pan: const Offset(-80, 0));
+    await pad.panZoomEnd();
+    await t.pump();
+    expect(t.getTopLeft(title).dx, lessThan(before - 20));
+
+    await tool('Escribir texto');
+    await t.tapAt(const Offset(600, 400)); // the ink lets clicks through
+    await t.pump(kDoubleTapTimeout);
+    await type(t, 'nota');
+    expect(blocks(), [(Kind.text, 'hola'), (Kind.text, 'nota')]);
+    expect(stored('a').strokes.length, 3);
+  }, variant: onMac);
+
   testWidgets('new note takes the focus; delete from the row menu', (t) async {
     await open(t, [(Kind.text, '')]);
     await press(t, LogicalKeyboardKey.keyN, meta: true);
     await type(t, 'Hola');
     expect(loadAll(dir).first.title, 'Hola');
-    await t.tap(find.text('⋯').first);
+    await t.tap(find.text('⋯').at(2));
     await t.pump();
-    await t.tap(find.text('⋯').first); // clicking the button again closes it
+    await t.tap(find.text('⋯').at(2)); // clicking the button again closes it
     await t.pump();
-    expect(find.text('Eliminar nota'), findsNothing);
-    await t.tap(find.text('⋯').first);
+    expect(find.text('Eliminar página'), findsNothing);
+    await t.tap(find.text('⋯').at(2));
     await t.pump();
-    await t.tap(find.text('Eliminar nota'));
+    await t.tap(find.text('Eliminar página'));
     await t.pump();
     expect([for (final n in loadAll(dir)) n.id], ['a', 'b']);
     for (var i = 0; i < 2; i++) {
-      await t.tap(find.text('⋯').first);
+      await t.tap(find.text('⋯').at(2));
       await t.pump();
-      await t.tap(find.text('Eliminar nota'));
+      await t.tap(find.text('Eliminar página'));
       await t.pump();
     }
-    expect(find.text('No hay notas'), findsOneWidget);
+    expect(find.text('No hay páginas'), findsOneWidget);
+  }, variant: onMac);
+
+  testWidgets('pages without a section show in the default one', (t) async {
+    await open(t, [(Kind.text, '')]);
+    expect(find.text('Mi bloc'), findsOneWidget);
+    expect(row('general'), findsOneWidget);
+    expect(row('a'), findsOneWidget);
+    expect(row('b'), findsOneWidget);
+    expect(stored('a').section, ''); // not rewritten until saved
+    await type(t, 'x');
+    expect(stored('a').section, 'general');
+  }, variant: onMac);
+
+  testWidgets('create and rename a bloc and sections, with a page inside', (t) async {
+    await open(t, [(Kind.text, 'x')]);
+    await type(t, 'y');
+    await t.tap(find.text('+').first);
+    await t.pump();
+    await t.pump();
+    await t.enterText(find.byType(TextField).first, 'Trabajo');
+    await press(t, LogicalKeyboardKey.keyZ, meta: true); // not the page's undo
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pump();
+    var bloc = loadBlocs(dir).last;
+    expect((bloc.name, bloc.sections.single.name), ('Trabajo', 'Nueva sección'));
+    expect(blocks(), [(Kind.text, 'xy')]);
+    expect(find.text('No hay páginas'), findsOneWidget);
+
+    await press(t, LogicalKeyboardKey.keyN, meta: true);
+    await type(t, 'Acta');
+    expect(loadAll(dir).first.title, 'Acta');
+    expect(loadAll(dir).first.section, bloc.sections.single.id);
+
+    await menu(t, bloc.id, 'Nueva sección');
+    await t.enterText(find.byType(TextField).first, 'Ideas');
+    await t.tap(find.text('Mi bloc')); // losing the focus saves
+    await t.pump();
+    await t.pump();
+    bloc = loadBlocs(dir).last;
+    expect([for (final s in bloc.sections) s.name], ['Nueva sección', 'Ideas']);
+
+    await menu(t, bloc.sections.last.id, 'Cambiar nombre');
+    await t.enterText(find.byType(TextField).first, 'Otra');
+    await press(t, LogicalKeyboardKey.escape);
+    expect(loadBlocs(dir).last.sections.last.name, 'Ideas');
+
+    // With pages: explained, not offered. Empty: deleted, and another section opens.
+    await menu(t, bloc.sections.first.id, null);
+    expect(find.text('Tiene 1 página'), findsOneWidget);
+    await t.tap(find.text('Eliminar sección'));
+    await t.pump();
+    expect(loadBlocs(dir).last.sections.length, 2);
+    await t.tapAt(const Offset(900, 700));
+    await t.pump();
+    await menu(t, bloc.sections.last.id, 'Eliminar sección');
+    expect(loadBlocs(dir).last.sections.single.name, 'Nueva sección');
+    expect(find.text('No hay páginas'), findsNothing);
+  }, variant: onMac);
+
+  testWidgets('a moved page stays moved through edits and undo; links follow it', (t) async {
+    saveBlocs(dir, const [
+      Bloc('b1', 'Uno', [Section('s1', 'Primera')]),
+      Bloc('b2', 'Dos', [Section('s2', 'Segunda')]),
+    ]);
+    await open(t, [(Kind.text, '[[#b]]')]);
+    await type(t, 'x');
+    await menu(t, 'a', 'Dos / Segunda');
+    expect(stored('a').section, 's2');
+    expect(row('a'), findsOneWidget); // the open page takes the column with it
+    expect(row('b'), findsNothing);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(blocks(), [(Kind.text, '[[#b]]')]);
+    expect(stored('a').section, 's2');
+
+    await t.tap(find.text('Uno')); // closed; following the link opens it
+    await t.pump();
+    expect(row('s1'), findsNothing);
+    await t.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await t.tap(find.descendant(of: find.byType(NoteEditor), matching: find.text('Compras')));
+    await t.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await t.pump(kDoubleTapTimeout);
+    expect(row('s1'), findsOneWidget);
+    expect(row('b'), findsOneWidget);
+    expect(row('a'), findsNothing);
+  }, variant: onMac);
+
+  testWidgets('dragging reorders blocs and moves sections between them', (t) async {
+    saveBlocs(dir, const [
+      Bloc('b1', 'Uno', [Section('s1', 'Primera'), Section('s2', 'Segunda')], color: 3),
+      Bloc('b2', 'Dos', [Section('s3', 'Tercera')]),
+    ]);
+    await open(t, [(Kind.text, '')]);
+    List<String> shape() => [for (final b in loadBlocs(dir)) '${b.id}:${b.sections.map((s) => s.id).join(',')}'];
+
+    await drag(t, 's3', 's1'); // the only section of its bloc
+    await drag(t, 'a', 's3'); // a page
+    expect(shape(), ['b1:s1,s2', 'b2:s3']);
+    await drag(t, 's2', 's1');
+    expect(shape(), ['b1:s2,s1', 'b2:s3']);
+    await drag(t, 's2', 'b2');
+    expect(shape(), ['b1:s1', 'b2:s3,s2']);
+    await drag(t, 's2', 's3');
+    expect(shape(), ['b1:s1', 'b2:s2,s3']);
+    await drag(t, 'b2', 'b1');
+    expect(shape(), ['b2:s2,s3', 'b1:s1']);
+    await drag(t, 'b2', null);
+    expect(shape(), ['b1:s1', 'b2:s2,s3']);
+    expect(loadBlocs(dir).first.color, 3);
+  }, variant: onMac);
+
+  testWidgets('dragging orders and nests pages; edits and undo keep their place', (t) async {
+    await pages(t, ['a', 'b', 'c', 'd']);
+    expect(shown(t), ['a', 'b', 'c', 'd']);
+    await drag(t, 'c', 'a');
+    expect(shown(t), ['c', 'a', 'b', 'd']);
+    await drag(t, 'c', null);
+    expect(shown(t), ['a', 'b', 'd', 'c']);
+
+    await drag(t, 'd', 'a', lower: true);
+    await drag(t, 'c', 'a', lower: true);
+    expect(shown(t), ['a', '-d', '-c', 'b']);
+    await drag(t, 'a', 'd'); // into its own subpage
+    expect(shown(t), ['a', '-d', '-c', 'b']);
+    await drag(t, 'a', 'b', lower: true); // has subpages: goes before, not inside
+    expect(shown(t), ['a', '-d', '-c', 'b']);
+    await drag(t, 'c', 'd');
+    expect(shown(t), ['a', '-c', '-d', 'b']);
+
+    // The editor's history is from before the move.
+    await t.tap(row('b'));
+    await t.pump();
+    await t.tap(find.byType(EditableText).last);
+    await t.pump();
+    await type(t, 'x');
+    await drag(t, 'b', 'c');
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(blocks('b'), [(Kind.text, '')]);
+    expect(shown(t), ['a', '-b', '-c', '-d']);
+    await drag(t, 'b', null);
+    expect(shown(t), ['a', '-c', '-d', 'b']);
+
+    // The same after a restart.
+    await t.pumpWidget(const SizedBox());
+    await t.pumpWidget(AmatlApp(dir: dir));
+    expect(shown(t), ['a', '-c', '-d', 'b']);
+  }, variant: onMac);
+
+  testWidgets('subpages follow their page, and take its place when it is deleted', (t) async {
+    saveBlocs(dir, const [
+      Bloc('bloc', 'Uno', [Section('general', 'Primera'), Section('s2', 'Segunda')]),
+    ]);
+    await pages(t, ['a', 'b', 'c', 'd']);
+    await drag(t, 'c', 'b', lower: true);
+    await drag(t, 'd', 'b', lower: true);
+    expect(shown(t), ['a', 'b', '-c', '-d']);
+    await t.tap(row('c'));
+    await t.pump();
+    await menu(t, 'b', 'Uno / Segunda');
+    expect(shown(t), ['b', '-c', '-d']); // the open subpage brings the column along
+    expect(stored('c').section, 's2');
+    await menu(t, 'b', 'Uno / Primera');
+    expect(shown(t), ['b', '-c', '-d', 'a']);
+    await menu(t, 'b', 'Eliminar página');
+    expect(shown(t), ['c', 'd', 'a']);
+    expect(stored('c').parent, '');
+
+    await menu(t, 'd', 'Nueva subpágina');
+    await type(t, 'Hija');
+    final child = loadAll(dir).firstWhere((n) => n.title == 'Hija');
+    expect(child.parent, 'd');
+    expect(shown(t), ['c', 'd', '-${child.id}', 'a']);
+    // Deleted outside the app: its subpage must not disappear.
+    delete(dir, 'd');
+    await t.pumpWidget(const SizedBox());
+    await t.pumpWidget(AmatlApp(dir: dir));
+    expect(shown(t), containsAll(['a', 'c', child.id]));
+  }, variant: onMac);
+
+  testWidgets('a click with a shaky hand still selects', (t) async {
+    await pages(t, ['a', 'b']);
+    final mouse = await t.startGesture(t.getCenter(row('b')), kind: PointerDeviceKind.mouse);
+    await mouse.moveBy(const Offset(3, 0));
+    await t.pump();
+    await mouse.up();
+    await t.pump();
+    expect(find.descendant(of: find.byType(NoteEditor), matching: find.text('b')), findsOneWidget);
+    expect(shown(t), ['a', 'b']);
+  }, variant: onMac);
+
+  testWidgets('search finds pages anywhere; Enter opens the first, Esc leaves', (t) async {
+    saveBlocs(dir, const [
+      Bloc('b1', 'Uno', [Section('s1', 'Primera')]),
+      Bloc('b2', 'Dos', [Section('s2', 'Segunda')], closed: true),
+    ]);
+    save(dir, Note(id: 'z', section: 's2', title: 'Viaje', blocks: [Block(1, Kind.text, 'Reservar avión', 0)]));
+    await open(t, [(Kind.text, 'hola')]);
+    await type(t, 'x');
+    await press(t, LogicalKeyboardKey.keyK, meta: true);
+    await t.enterText(find.byType(TextField).first, 'AVION');
+    await t.pump();
+    expect(find.text('1 resultado'), findsOneWidget);
+    expect(find.text('Dos / Segunda  ·  Reservar avión'), findsOneWidget);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true); // not the page's undo
+    expect(blocks(), [(Kind.text, 'holax')]);
+    await press(t, LogicalKeyboardKey.escape);
+    expect(shown(t), containsAll(['a', 'b']));
+
+    await press(t, LogicalKeyboardKey.keyF, meta: true);
+    await t.enterText(find.byType(TextField).first, 'nada de esto');
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pump();
+    expect(find.text('Sin resultados'), findsOneWidget);
+    await t.enterText(find.byType(TextField).first, 'avion');
+    await t.testTextInput.receiveAction(TextInputAction.done);
+    await t.pump();
+    await t.pump();
+    expect(shown(t), ['z']);
+    expect(row('s2'), findsOneWidget); // its bloc was closed
+  }, variant: onMac);
+
+  testWidgets('colors and closed blocs are remembered', (t) async {
+    await open(t, [(Kind.text, '')]);
+    await menu(t, 'general', null);
+    await t.tap(find.bySemanticsLabel('Verde'));
+    await t.pump();
+    expect(loadBlocs(dir).single.sections.single.color, 6);
+    await t.tap(find.text('Mi bloc'));
+    await t.pump();
+    await t.pumpWidget(const SizedBox());
+    await t.pumpWidget(AmatlApp(dir: dir));
+    expect(row('general'), findsNothing);
+    await t.tap(find.text('Mi bloc'));
+    await t.pump();
+    expect(t.widget<Emblem>(find.descendant(of: row('general'), matching: find.byType(Emblem))).color, 6);
   }, variant: onMac);
 }

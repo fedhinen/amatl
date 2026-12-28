@@ -22,7 +22,7 @@ const danger = Color(0xFFC4313A);
 const dangerSoft = Color(0xFFFBEDEE);
 const dangerEdge = Color(0xFFF0C9CC);
 
-/// Colors for blocs and sections, which store the index: don't reorder. Only for the emblem.
+/// Colors for blocs, sections and strokes, which store the index: don't reorder. Only for the emblem and ink.
 const tags = [
   ('Azul', Color(0xFF2563D9)),
   ('Índigo', Color(0xFF5B4FD6)),

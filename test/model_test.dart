@@ -140,12 +140,111 @@ void main() {
     expect(n.blocks[0].id, d);
   });
 
+  test('boxes: round trip, old files, bad data', () {
+    Note reload(Note n) => Note.fromJson(jsonDecode(jsonEncode(n.toJson())) as Map<String, dynamic>);
+    final n = note([(Kind.text, 'a', 0)]);
+    expect(n.toJson().containsKey('boxes'), false);
+    expect(reload(n).boxes, [Box.first]);
+    final box = n.addBox(500, 40, 360);
+    n.blocks.add(n.block(Kind.text, 'b', 0, box: box));
+    expect(reload(n).sameAs(n), true);
+    expect(n.clone().sameAs(n), true);
+    final before = n.clone();
+    n.boxes[1] = n.boxes[1].copyWith(x: 10);
+    expect(n.sameAs(before), false);
+
+    n.boxes.removeAt(1); // its text still needs a place
+    expect([for (final b in reload(n).boxes) b.id], [0, box]);
+    expect(Box.fromJson({'id': 3, 'x': -5, 'y': 'z', 'w': 1}), const Box(3, 0, 0, Box.minWidth));
+  });
+
+  test('blocks keep to their box', () {
+    final n = note([(Kind.numbered, 'a', 0), (Kind.text, 'b', 0)]);
+    final box = n.addBox(0, 0, 360);
+    n.blocks.add(n.block(Kind.numbered, 'c', 1, box: box));
+    n.blocks.insert(1, n.block(Kind.numbered, 'a2', 0));
+    n.blocks.removeAt(2);
+    expect(n.numberFor(1), 2);
+    expect(n.numberFor(2), 1);
+    expect(n.subtreeEnd(1), 2); // the next one is deeper, but in another box
+    n.indent(2, deeper: true);
+    expect(n.blocks[2].indent, 1);
+    n.enter(2, 1);
+    expect(n.blocks[3].box, box);
+    n.blocks.removeAt(3);
+    n.blocks[2]
+      ..kind = Kind.text
+      ..indent = 0;
+    expect(n.backspaceAtStart(2), null);
+    expect(n.blocks.length, 3);
+
+    final [a, a2, c] = [for (final b in n.blocks) b.id];
+    n.moveBlock(c, a2);
+    expect([for (final b in n.blocks) (b.id, b.box)], [(a, 0), (c, 0), (a2, 0)]);
+    n.moveBlock(a, null, box: box);
+    expect([for (final b in n.blocks) (b.id, b.box)], [(c, 0), (a2, 0), (a, box)]);
+    n.moveBlock(c, null, box: 0);
+    expect([for (final b in n.blocks) (b.id, b.box)], [(a2, 0), (c, 0), (a, box)]);
+  });
+
+  test('empty boxes are dropped, except the one in use', () {
+    final n = note([(Kind.text, '', 0)]);
+    final todo = n.addBox(0, 0, 360);
+    n.blocks.add(n.block(const Kind.todo(false), '', 0, box: todo));
+    n.dropEmptyBoxes(keep: 0);
+    expect(n.boxes.length, 2);
+    n.dropEmptyBoxes();
+    expect([for (final b in n.boxes) b.id], [todo]);
+    expect(n.blocks.length, 1);
+  });
+
+  test('parent and order survive the round trip and are not edits', () {
+    final n = Note(id: 'a', parent: 'p', order: 7, updatedAt: 9, blocks: []);
+    for (final m in [n.clone(), Note.fromJson(jsonDecode(jsonEncode(n.toJson())) as Map<String, dynamic>)]) {
+      expect((m.parent, m.order), ('p', 7));
+    }
+    expect(n.sameAs(n.clone()..parent = ''..order = 1), true);
+  });
+
+  test('bloc and section colors: missing or bad ones are graphite', () {
+    for (final bad in [null, -1, 8, 'azul']) {
+      final b = Bloc.fromJson({
+        'id': 'b',
+        'name': 'B',
+        'color': bad,
+        'sections': [{'id': 's', 'name': 'S', 'color': bad}],
+      });
+      expect((b.color, b.sections.single.color, b.closed), (graphite, graphite, false));
+    }
+  });
+
+  test('search ignores case and accents; titles first, then text, links and cells', () {
+    Note n(String id, String title, Kind kind, String text) => Note(id: id, title: title, blocks: [Block(1, kind, text, 0)]);
+    final notes = [
+      n('t', 'x', const Kind.table([['', 'Camión azul']]), ''),
+      n('l', 'y', Kind.text, 'una frase bastante larga y luego [[#c]] al final'),
+      n('c', 'El CAMION', Kind.text, ''),
+      n('o', 'Año', Kind.text, ''),
+    ];
+    final titles = {for (final n in notes) n.id: n.title};
+    List<(String, String)> found(String q) => [for (final h in search(notes, q, titles)) (h.note.id, h.snippet)];
+    expect(found(' camión '), [('c', ''), ('t', 'Camión azul'), ('l', '…luego El CAMION al final')]);
+    expect(found('ano'), isEmpty);
+    expect(found('año').single.$1, 'o');
+    expect(found('  '), isEmpty);
+  });
+
   test('reads and writes the files of the Rust version', () {
     final json = jsonDecode(File('test/fixtures/rust_note.json').readAsStringSync()) as Map<String, dynamic>;
     final n = Note.fromJson(json);
     (json['blocks'] as List).last.addAll({'text': '', 'indent': 0}); // defaults
+    json['order'] = json['updated_at']; // pages start in the order they were shown
     expect(jsonDecode(jsonEncode(n.toJson())), json);
     expect(n.clone().sameAs(n), true);
+
+    n.section = 's1';
+    expect(Note.fromJson(jsonDecode(jsonEncode(n.toJson())) as Map<String, dynamic>).section, 's1');
+    expect(n.clone().section, 's1');
 
     n.migrate();
     expect((n.blocks[6].kind, n.blocks[6].text), (Kind.text, '[[#b]](depende)'));
@@ -188,6 +287,40 @@ void main() {
     expect([for (final m in linkToken.allMatches(t)) (m[1], captionAt(t, m.end))],
         [('ab1', 'usa'), ('c', 'cita'), ('d', null), ('e', null), ('f', null)]);
     expect(expand('ver [[#ab1]](usa) y [[#zz]]', (id) => id == 'ab1' ? 'Proyecto' : null),
-        'ver Proyecto(usa) y Nota eliminada');
+        'ver Proyecto(usa) y Página eliminada');
+  });
+
+  test('strokes: round trip, damaged ones skipped, copies are equal', () {
+    final n = note([(Kind.text, 'a', 0)]);
+    expect(n.toJson().containsKey('strokes'), false);
+    expect(Note.fromJson(n.toJson()).strokes, isEmpty);
+
+    final copy = n.clone();
+    n.strokes = [Stroke(2, const [Offset(1.25, -3), Offset(40, 5)], dotted: true)];
+    expect(copy.strokes, isEmpty);
+    expect(n.sameAs(copy), false);
+    expect(n.sameAs(n.clone()), true);
+
+    final json = n.toJson();
+    expect(Note.fromJson(json).toJson(), json);
+    json['strokes'] = [
+      ...json['strokes'] as List,
+      3,
+      for (final points in ['', '1', '1 x', '1 NaN', null]) {'color': 0, 'points': points},
+      {'color': 99, 'points': '7 8'},
+    ];
+    final [first, last] = Note.fromJson(json).strokes;
+    expect((first.color, first.dotted, first.points.last), (2, true, const Offset(40, 5)));
+    expect((last.color, last.dotted, last.points.single), (graphite, false, const Offset(7, 8)));
+  });
+
+  test('a stroke is touched anywhere along it, not only at its points', () {
+    final s = Stroke(0, const [Offset(0, 0), Offset(100, 0), Offset(100, 100)]);
+    expect(s.touches(const Offset(50, 7), 8), true);
+    expect(s.touches(const Offset(50, 9), 8), false);
+    expect(s.touches(const Offset(30, 70), 8), false); // inside its bounds
+    expect(s.touches(const Offset(-20, 0), 8), false);
+    final dot = Stroke(0, const [Offset(5, 5)]);
+    expect((dot.touches(const Offset(5, 12), 8), dot.touches(const Offset(5, 14), 8)), (true, false));
   });
 }

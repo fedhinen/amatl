@@ -29,4 +29,25 @@ void main() {
     expect(broken.existsSync(), true);
     expect(loadAll(Directory('${dir.path}/nada')), isEmpty);
   });
+
+  test('blocs: default, round trip, damaged file set aside', () {
+    final dir = Directory.systemTemp.createTempSync('amatl-test-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    expect(loadBlocs(dir), defaultBlocs);
+
+    const blocs = [
+      Bloc('b1', 'Casa ñ', [Section('s1', 'Uno', color: 2), Section('s2', 'Dos')], color: 0, closed: true),
+    ];
+    saveBlocs(dir, blocs);
+    expect([for (final b in loadBlocs(dir)) b.toJson()], [for (final b in blocs) b.toJson()]);
+    expect((loadBlocs(dir).single.color, loadBlocs(dir).single.closed), (0, true));
+    expect(loadAll(dir), isEmpty);
+
+    for (final bad in ['{', '[{"id":"b","name":"B","sections":[]}]']) {
+      File('${dir.path}/blocs.json').writeAsStringSync(bad);
+      expect(loadBlocs(dir), defaultBlocs);
+      expect(File('${dir.path}/blocs.json').existsSync(), false);
+      expect(File('${dir.path}/blocs.json.roto').readAsStringSync(), bad);
+    }
+  });
 }

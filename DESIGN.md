@@ -271,7 +271,7 @@ Neutros fríos y casi grises, un azul profundo de acción y colores semánticos 
 - El estado se muestra siempre como **punto de 7 px y etiqueta**, nunca solo con color. El estado neutro o desconocido usa un punto Terciario y texto Secundario.
 
 ### Tertiary (etiquetas del usuario)
-Ocho colores para identificar agrupaciones (organizaciones, proyectos, espacios). Todos son lo bastante oscuros para llevar texto blanco encima: Azul #2563D9, Índigo #5B4FD6, Violeta #8B3FC4, Frambuesa #C23768, Naranja #C25414, Ámbar #A87405, Verde #1F8A55, Grafito #4F5560. Se usan solo en el emblema del monograma, nunca en fondos de página ni en texto.
+Ocho colores para identificar agrupaciones (organizaciones, proyectos, espacios). Todos son lo bastante oscuros para llevar texto blanco encima: Azul #2563D9, Índigo #5B4FD6, Violeta #8B3FC4, Frambuesa #C23768, Naranja #C25414, Ámbar #A87405, Verde #1F8A55, Grafito #4F5560. Se usan solo en el emblema del monograma y en los trazos a mano alzada, nunca en fondos de página ni en texto.
 
 ### Neutral
 - **Suelo** (#F7F7F8): fondo de la ventana y de la columna de contenido.
@@ -317,8 +317,12 @@ Escala compacta de escritorio: el texto base es de 13 px y el título de página
 
 ## Layout
 
-- **Ventana:** 1180 × 760 por defecto y mínimo 760 × 520. Barra de título transparente, con los semáforos en (14, 14).
-- **Estructura:** dos columnas. La barra lateral mide 232 px de ancho fijo, con un espacio superior de 38 px para los semáforos, la navegación desplazable en el centro y Ajustes fijo abajo, tras una línea fina. La columna de contenido es flexible, con un espacio superior de 28 px y padding lateral de 32 px, 12 px arriba y 72 px abajo para que el último elemento no quede bajo un toast.
+- **Ventana:** 1180 × 760 por defecto y mínimo 980 × 520. Barra de título transparente, con los semáforos en (14, 14).
+- **Estructura:** tres columnas: blocs con sus secciones (barra lateral), páginas de la sección elegida y contenido. La columna de páginas mide 220 px y comparte fondo, línea, espacio superior e ítems con la barra lateral; arriba lleva la búsqueda de todos los blocs, cuyos resultados ocupan la columna mientras se escribe. Secciones y subpáginas se sangran 18 px. La barra lateral mide 232 px de ancho fijo, con un espacio superior de 38 px para los semáforos, la navegación desplazable en el centro y Ajustes fijo abajo, tras una línea fina. La columna de contenido es flexible, con un espacio superior de 28 px y padding lateral de 32 px, 12 px arriba y 72 px abajo para que el último elemento no quede bajo un toast.
+- **Lienzo de la página:** blanco, crece hacia la derecha y hacia abajo y se desplaza en las dos direcciones a la vez. El título va en el origen (texto a 33 px de la izquierda y 28 px de arriba) y se desplaza con el resto; siempre quedan 240 px libres tras la última caja. Un clic en un punto vacío crea ahí una caja.
+- **Caja de bloques:** 668 px de ancho la primera y 360 px las creadas con un clic; 120 px como mínimo. El alto sigue al contenido. Sin marco en reposo; al pasar el ratón, línea fina, radio de 7 px y una franja superior de 12 px (#F3F3F5) para moverla. El borde derecho (8 px) cambia el ancho. Sin sombra.
+- **Trazos a mano alzada:** van sobre el texto y no siguen a las cajas; el lienzo crece con ellos. Sólido de 2 px; punteado con puntos de 3 px cada 6 px. Extremos redondos.
+- **Barra de dibujo:** flotante, centrada a 12 px del borde inferior del editor, con la superficie de un menú (borde #D4D4DA, radio de 10 px, padding de 5 px, sombra lg). Botones de 28 px de alto: Texto, sólido, punteado y Borrar; el elegido lleva fondo #E8F0FC. Las muestras de color (18 px) solo aparecen con un trazo elegido. Con una herramienta de dibujo el cursor es una cruz.
 - **Cabecera de página:** título y subtítulo a la izquierda; búsqueda (280 px), menú ⋯ y acción principal a la derecha, en una sola línea, con 20 px de separación por debajo.
 - **Listas:** los grupos se apilan con 20 px de separación. Cada grupo lleva un título de 12 px encima, con 6 px de aire, y debajo una caja blanca con sus filas.
 - **Anatomía de fila (54 px):** tile de 32 px, una columna flexible con el nombre y la sublínea, una columna fija de 150 px para el estado, la acción principal (122 px como mínimo) y el menú ⋯. Las columnas fijas alinean el estado y las acciones de todas las filas.
@@ -348,7 +352,7 @@ Las esquinas son suaves y escalan con el tamaño del elemento:
 - 10 px: grupos de lista, menús, toasts y estados vacíos (el radio de los contenedores).
 - 12 px: tile grande de 48 px.
 - Círculo completo: puntos de estado (7 px), muestras de color (30 px con un anillo de 2 px y un círculo interior de 20 px) y el punto pulsante de "ocupado" (8 px).
-- **Emblema de monograma:** cuadrado con radio del 28 % de su lado, fondo con el color de la etiqueta, inicial en blanco al 56 % del tamaño y peso 600. Se usa a 16, 18, 24 y 38 px.
+- **Emblema de monograma:** cuadrado con radio del 28 % de su lado, fondo con el color de la etiqueta, inicial en blanco al 56 % del tamaño y peso 600. Se usa a 16, 18, 24 y 38 px. Sobre una fila seleccionada lleva un borde blanco de 1 px, para que el azul no se pierda.
 
 Todos los bordes son de 1 px. Los contenedores recortan su contenido (`overflow: hidden`), así que las filas heredan las esquinas del grupo.
 
@@ -370,7 +374,7 @@ Cuadrado de 28 px (22 px en las cabeceras de la barra lateral), radio de 7 px e 
 Blancos, con borde de 1 px #D4D4DA, radio de 7 px, padding de 4 × 10 px y texto de 14 px. Al enfocarse, el borde pasa a azul y aparece un anillo de 3 px de azul al 22 %. Placeholder en Terciario, cursor azul de 1.5 px y selección en #CFE0FA. El campo de búsqueda muestra "⌘K" en 11 px Terciario, alineado a la derecha dentro del campo.
 
 ### Navigation (barra lateral)
-Ítems de 30 px con padding de 7 px, radio de 7 px y 9 px entre el icono o emblema (17 a 18 px) y el nombre; contador opcional a la derecha en 12 px Terciario. **Seleccionado:** fondo azul sólido, texto e icono blancos, contador #DCE8FB. Hover #E3E3E7. Hay 1 px entre ítems y las secciones se encabezan con un Section Label que puede llevar un "+" de 22 px.
+Ítems de 30 px con padding de 7 px, radio de 7 px y 9 px entre el icono o emblema (17 a 18 px) y el nombre; contador opcional a la derecha en 12 px Terciario. **Seleccionado:** fondo azul sólido, texto e icono blancos, contador #DCE8FB. Hover #E3E3E7. **Arrastrar:** una línea azul de 2 px marca que el elemento caerá antes del ítem; un velo #CFE0FA al 60 %, que caerá dentro. Si no se permite soltar, no aparece nada. Hay 1 px entre ítems y las secciones se encabezan con un Section Label que puede llevar un "+" de 22 px.
 
 ### Grouped List (Signature Component)
 *El núcleo del sistema: cada objeto es una fila y cada fila tiene una acción.* Caja blanca con borde #E4E4E8 y radio de 10 px. Las filas miden 54 px como mínimo, con padding de 8 × 12 px y 12 px de separación entre partes, y se separan con una línea superior (salvo la primera). Hover #FAFAFB. La anatomía se describe en Layout. Lo secundario de una fila (mover, copiar, editar, eliminar) va en su menú ⋯, nunca como botones sueltos.

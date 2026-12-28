@@ -1,3 +1,5 @@
+import 'dart:ui' show Offset, Rect, Size;
+
 import 'package:flutter/foundation.dart';
 
 /// Names are the "type" tag in the note files.
@@ -315,6 +317,50 @@ class Bloc {
       };
 }
 
+/// A freehand line on the page. Compared by identity: copies of a note share their strokes.
+class Stroke {
+  /// Index in `theme.tags`.
+  final int color;
+  final bool dotted;
+
+  /// From the canvas origin, like boxes, but may be negative (over the title). At least one.
+  final List<Offset> points;
+  Stroke(this.color, this.points, {this.dotted = false});
+
+  late final Rect bounds = points.fold(
+      points.first & Size.zero, (r, p) => r.expandToInclude(p & Size.zero));
+
+  /// Whether any part of it is within `radius` of `p`.
+  bool touches(Offset p, double radius) {
+    if (!bounds.inflate(radius).contains(p)) return false;
+    var a = points.first;
+    for (final b in points) {
+      final ab = b - a;
+      final ap = p - a;
+      final t = ab == Offset.zero ? 0.0 : ((ap.dx * ab.dx + ap.dy * ab.dy) / ab.distanceSquared).clamp(0.0, 1.0);
+      if ((ap - ab * t).distance <= radius) return true;
+      a = b;
+    }
+    return false;
+  }
+
+  /// Null if damaged: one bad stroke must not make the whole file count as damaged.
+  static Stroke? fromJson(Object? j) {
+    if (j is! Map || j['points'] is! String) return null;
+    final n = [for (final s in (j['points'] as String).split(' ')) double.tryParse(s) ?? double.nan];
+    if (n.length.isOdd || n.any((v) => !v.isFinite)) return null;
+    return Stroke(_color(j['color']), [for (var i = 0; i < n.length; i += 2) Offset(n[i], n[i + 1])],
+        dotted: j['dotted'] == true);
+  }
+
+  /// Points go in one string: as a list, the indented file would have a line per number.
+  Map<String, dynamic> toJson() => {
+        'color': color,
+        'dotted': dotted,
+        'points': [for (final p in points) '${p.dx.toStringAsFixed(1)} ${p.dy.toStringAsFixed(1)}'].join(' '),
+      };
+}
+
 /// A page.
 class Note {
   String id;
@@ -332,6 +378,9 @@ class Note {
   List<Block> blocks;
   List<Box> boxes;
 
+  /// Bottom to top. Copies share the list: replace it to change it.
+  List<Stroke> strokes;
+
   Note({
     required this.id,
     this.section = '',
@@ -341,6 +390,7 @@ class Note {
     this.updatedAt = 0,
     required this.blocks,
     List<Box>? boxes,
+    this.strokes = const [],
   })  : order = order ?? updatedAt,
         boxes = boxes ?? [Box.first];
 
@@ -362,6 +412,10 @@ class Note {
             for (final b in boxes) Box.fromJson(b as Map<String, dynamic>)
           else
             Box.first,
+        ],
+        strokes = [
+          if (j['strokes'] case final List strokes)
+            for (final s in strokes) ?Stroke.fromJson(s),
         ] {
     // Text in a box that isn't listed must still show.
     for (final b in blocks) {
@@ -378,6 +432,7 @@ class Note {
         'updated_at': updatedAt,
         'blocks': [for (final b in blocks) b.toJson()],
         if (!listEquals(boxes, const [Box.first])) 'boxes': [for (final b in boxes) b.toJson()],
+        if (strokes.isNotEmpty) 'strokes': [for (final s in strokes) s.toJson()],
       };
 
   Note clone() => Note(
@@ -388,7 +443,8 @@ class Note {
       title: title,
       updatedAt: updatedAt,
       blocks: [for (final b in blocks) Block(b.id, b.kind, b.text, b.indent, box: b.box)],
-      boxes: [...boxes]);
+      boxes: [...boxes],
+      strokes: strokes);
 
   /// Same content. Ignores section, parent and order: moving a page is not an edit to undo.
   bool sameAs(Note o) =>
@@ -396,6 +452,7 @@ class Note {
       title == o.title &&
       updatedAt == o.updatedAt &&
       listEquals(boxes, o.boxes) &&
+      listEquals(strokes, o.strokes) &&
       blocks.length == o.blocks.length &&
       Iterable<int>.generate(blocks.length).every((i) => blocks[i].sameAs(o.blocks[i]));
 

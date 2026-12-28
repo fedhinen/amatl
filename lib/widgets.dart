@@ -114,10 +114,12 @@ class _Snap extends SingleChildLayoutDelegate {
 
 /// Floating menu surface.
 class MenuBox extends StatelessWidget {
-  final double width;
+
+  /// That of the child if not given.
+  final double? width;
   final double maxHeight;
   final Widget child;
-  const MenuBox({super.key, required this.width, this.maxHeight = double.infinity, required this.child});
+  const MenuBox({super.key, this.width, this.maxHeight = double.infinity, required this.child});
 
   @override
   Widget build(BuildContext context) => Container(

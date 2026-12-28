@@ -4,6 +4,7 @@ import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'block_field.dart';
+import 'ink.dart';
 import 'model.dart';
 import 'theme.dart' as theme;
 import 'widgets.dart';
@@ -26,6 +27,9 @@ const _margin = 240.0;
 const _strip = 12.0;
 const _edge = 8.0;
 const _boxWidth = 360.0;
+
+/// How close to a stroke the eraser takes it.
+const _eraser = 8.0;
 
 /// Table spacing, shared with the drag handle so it centers on the header row.
 const _tablePy = 6.0;
@@ -205,7 +209,16 @@ class NoteEditorState extends State<NoteEditor> {
   /// The box being moved or resized as it was, and where the drag started.
   (Box, Offset)? _drag;
 
-  /// The area box positions are relative to.
+  Tool _tool = Tool.text;
+  int _color = graphite;
+
+  /// The stroke being drawn. Apart from the note, so each move repaints only it.
+  final _ink = ValueNotifier<Stroke?>(null);
+
+  /// Last point of the drawing or erasing under way, if any.
+  Offset? _penAt;
+
+  /// The area box and stroke positions are relative to.
   final _boxesKey = GlobalKey();
   final _horizontal = ScrollController();
   final _vertical = ScrollController();
@@ -222,6 +235,7 @@ class NoteEditorState extends State<NoteEditor> {
     for (final f in _fields.values) {
       f.dispose();
     }
+    _ink.dispose();
     _horizontal.dispose();
     _vertical.dispose();
     super.dispose();
@@ -604,9 +618,11 @@ class NoteEditorState extends State<NoteEditor> {
     _focusBlock(note.boxEnd(box) - 1);
   }
 
+  Offset _toCanvas(Offset global) => (_boxesKey.currentContext!.findRenderObject()! as RenderBox).globalToLocal(global);
+
   /// Add a box whose first line of text is at this point of the window; the caller fills it.
   int _addBox(Offset global) {
-    final p = (_boxesKey.currentContext!.findRenderObject()! as RenderBox).globalToLocal(global);
+    final p = _toCanvas(global);
     return note.addBox(max(0, p.dx - _gutter), max(0, p.dy - _strip * 2), _boxWidth);
   }
 
@@ -619,6 +635,89 @@ class NoteEditorState extends State<NoteEditor> {
     _focus((block.id, 0, 0), 0);
     setState(() {});
   }
+
+  // ---- Ink
+
+  /// Fingers are left out: they scroll, and a palm resting on a tablet must not draw.
+  static const _pens = {PointerDeviceKind.mouse, PointerDeviceKind.stylus};
+
+  void _setTool(Tool tool) => setState(() {
+        _tool = tool;
+        if (tool == Tool.text) return;
+        // A scope has nothing to release: it would pass the focus above the app's shortcuts, killing ⌘Z.
+        if (FocusManager.instance.primaryFocus case final f? when f is! FocusScopeNode) f.unfocus();
+        _slash = null;
+        note.dropEmptyBoxes();
+        _prune();
+      });
+
+  void _penDown(PointerDownEvent e) {
+    if (!_pens.contains(e.kind) || e.buttons & kPrimaryButton == 0) return;
+    final p = _penAt = _toCanvas(e.position);
+    if (_tool == Tool.eraser) {
+      _erase(p, p);
+    } else {
+      _ink.value = Stroke(_color, [p], dotted: _tool == Tool.dotted);
+    }
+  }
+
+  void _penMove(PointerMoveEvent e) {
+    final from = _penAt;
+    if (from == null || !_pens.contains(e.kind)) return;
+    final p = _toCanvas(e.position);
+    if ((p - from).distance < 2) return;
+    _penAt = p;
+    if (_ink.value case final s?) {
+      _ink.value = Stroke(s.color, [...s.points, p], dotted: s.dotted);
+    } else {
+      _erase(from, p);
+    }
+  }
+
+  void _penUp(PointerEvent e) {
+    if (_penAt == null || !_pens.contains(e.kind)) return;
+    _penAt = null;
+    if (_ink.value case final s?) {
+      note.strokes = [...note.strokes, s];
+      _ink.value = null;
+    }
+    _changed();
+  }
+
+  /// Remove the strokes touched on the way from `a` to `b`; the whole pass is one edit.
+  void _erase(Offset a, Offset b) {
+    final steps = ((b - a).distance / _eraser).ceil();
+    final left = [
+      for (final s in note.strokes)
+        if (!Iterable<int>.generate(steps + 1).any((i) => s.touches(Offset.lerp(a, b, steps == 0 ? 0 : i / steps)!, _eraser))) s,
+    ];
+    if (left.length < note.strokes.length) setState(() => note.strokes = left);
+  }
+
+  Widget _paper(List<Stroke> strokes, [Size size = Size.zero]) => IgnorePointer(
+        child: RepaintBoundary(child: CustomPaint(size: size, painter: InkPainter(strokes))),
+      );
+
+  /// Over the whole canvas while drawing, so nothing under it reacts.
+  Widget _inkCapture() => MouseRegion(
+        cursor: SystemMouseCursors.precise,
+        child: Listener(
+          onPointerDown: _penDown,
+          onPointerMove: _penMove,
+          onPointerUp: _penUp,
+          onPointerCancel: _penUp,
+          // Wins over the scrolling, which would also follow a stylus.
+          child: RawGestureDetector(
+            behavior: HitTestBehavior.opaque,
+            gestures: {
+              EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+                () => EagerGestureRecognizer(supportedDevices: _pens),
+                (_) {},
+              ),
+            },
+          ),
+        ),
+      );
 
   // ---- Rendering
 
@@ -1018,7 +1117,8 @@ class NoteEditorState extends State<NoteEditor> {
   /// Everything on the page. Clicking or dropping a block on an empty spot makes a box there.
   Widget _canvas(double minHeight) {
     final visible = note.visible();
-    return DragTarget<int>(
+    final ink = note.strokes.fold(Size.zero, (m, s) => Size(max(m.width, s.bounds.right), max(m.height, s.bounds.bottom)));
+    final page = DragTarget<int>(
       onAcceptWithDetails: (d) => _moveBlock(d.data, null, box: _addBox(d.offset)),
       builder: (context, _, _) => MouseRegion(
         cursor: SystemMouseCursors.text,
@@ -1048,18 +1148,47 @@ class NoteEditorState extends State<NoteEditor> {
                 ),
               ),
               // Not positioned, so the canvas grows with them.
-              Stack(key: _boxesKey, children: [for (final b in note.boxes) _box(b, visible)]),
+              Stack(key: _boxesKey, children: [
+                for (final b in note.boxes) _box(b, visible),
+                _paper(note.strokes, ink),
+                ValueListenableBuilder(valueListenable: _ink, builder: (_, s, _) => _paper([?s])),
+              ]),
               if (widget.incoming.isNotEmpty) SizedBox(width: Box.first.w, child: _incoming()),
             ]),
           ),
         ),
       ),
     );
+    return Stack(fit: StackFit.passthrough, children: [
+      page,
+      if (_tool != Tool.text) Positioned.fill(child: _inkCapture()),
+    ]);
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: (context, view) {
-        final right = note.boxes.fold(Box.first.w, (m, b) => max(m, b.x + b.w));
+  Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
+        _view(),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 12,
+          child: Center(
+            heightFactor: 1,
+            child: InkBar(
+              tool: _tool,
+              color: _color,
+              onTool: _setTool,
+              onColor: (c) => setState(() => _color = c),
+            ),
+          ),
+        ),
+      ]);
+
+  Widget _view() => LayoutBuilder(builder: (context, view) {
+        final right = [
+          for (final b in note.boxes) b.x + b.w,
+          for (final s in note.strokes) s.bounds.right,
+        ].fold(Box.first.w, max);
         // The two-dimensional scrollable brings no scrollbars of its own.
         return Scrollbar(
           controller: _vertical,

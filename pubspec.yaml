@@ -1,5 +1,5 @@
 name: amatl
-description: Notas por bloques para macOS
+description: Notas por bloques para macOS y tablets Android
 publish_to: 'none'
 version: 0.1.0+1
 
@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   material_ui: ^1.1.0
+  path_provider: ^2.1.7
 
 dev_dependencies:
   flutter_test:

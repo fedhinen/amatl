@@ -1,6 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderStack;
 import 'package:material_ui/material_ui.dart';
 
 import 'block_field.dart';
@@ -164,6 +165,23 @@ const _undoLimit = 200;
 /// Keystrokes in the same field closer than this are undone together.
 const _typingGroupMs = 1000;
 
+/// Holds the page still while a stroke is drawn: the palm that rests with the stylus would scroll it.
+class _PenPhysics extends ScrollPhysics {
+  final bool Function() drawing;
+  const _PenPhysics(this.drawing, {super.parent});
+
+  @override
+  _PenPhysics applyTo(ScrollPhysics? ancestor) => _PenPhysics(drawing, parent: buildParent(ancestor));
+
+  @override
+  double applyPhysicsToUserOffset(ScrollMetrics position, double offset) =>
+      drawing() ? 0 : super.applyPhysicsToUserOffset(position, offset);
+
+  @override
+  Simulation? createBallisticSimulation(ScrollMetrics position, double velocity) =>
+      drawing() ? null : super.createBallisticSimulation(position, velocity);
+}
+
 /// Edits its own copy of [note]; give it a new key to show another one.
 class NoteEditor extends StatefulWidget {
   final Note note;
@@ -179,6 +197,9 @@ class NoteEditor extends StatefulWidget {
   /// A note made from a link to a name that didn't exist yet; the app stores it.
   final void Function(Note note) onCreate;
 
+  /// Changed here, and kept by the app for the next page.
+  final Pen pen;
+
   const NoteEditor({
     super.key,
     required this.note,
@@ -187,6 +208,7 @@ class NoteEditor extends StatefulWidget {
     required this.onChanged,
     required this.onOpen,
     required this.onCreate,
+    required this.pen,
   });
 
   @override
@@ -206,11 +228,11 @@ class NoteEditorState extends State<NoteEditor> {
   /// Last field typed in and when, to group keystrokes.
   (FieldId, int)? _lastTyping;
 
-  /// The box being moved or resized as it was, and where the drag started.
-  (Box, Offset)? _drag;
+  /// The box being moved or resized as it was, where the drag started, the strokes as they were, and
+  /// those that go with the box.
+  (Box, Offset, List<Stroke>, Set<Stroke>)? _drag;
 
-  Tool _tool = Tool.text;
-  int _color = graphite;
+  Pen get _pen => widget.pen;
 
   /// The stroke being drawn. Apart from the note, so each move repaints only it.
   final _ink = ValueNotifier<Stroke?>(null);
@@ -639,11 +661,14 @@ class NoteEditorState extends State<NoteEditor> {
   // ---- Ink
 
   /// Fingers are left out: they scroll, and a palm resting on a tablet must not draw.
-  static const _pens = {PointerDeviceKind.mouse, PointerDeviceKind.stylus};
+  /// A stylus draws whatever the tool.
+  Set<PointerDeviceKind> get _pens =>
+      {PointerDeviceKind.stylus, if (_pen.tool != Tool.text) PointerDeviceKind.mouse};
 
   void _setTool(Tool tool) => setState(() {
-        _tool = tool;
+        _pen.tool = tool;
         if (tool == Tool.text) return;
+        if (tool != Tool.eraser) _pen.stroke = tool;
         // A scope has nothing to release: it would pass the focus above the app's shortcuts, killing ⌘Z.
         if (FocusManager.instance.primaryFocus case final f? when f is! FocusScopeNode) f.unfocus();
         _slash = null;
@@ -653,11 +678,16 @@ class NoteEditorState extends State<NoteEditor> {
 
   void _penDown(PointerDownEvent e) {
     if (!_pens.contains(e.kind) || e.buttons & kPrimaryButton == 0) return;
+    if (_pen.tool == Tool.text) _setTool(_pen.stroke);
     final p = _penAt = _toCanvas(e.position);
-    if (_tool == Tool.eraser) {
+    // Ends any scrolling under way.
+    for (final c in [_horizontal, _vertical]) {
+      c.jumpTo(c.offset);
+    }
+    if (_pen.tool == Tool.eraser) {
       _erase(p, p);
     } else {
-      _ink.value = Stroke(_color, [p], dotted: _tool == Tool.dotted);
+      _ink.value = Stroke(_pen.color, [p], dotted: _pen.tool == Tool.dotted);
     }
   }
 
@@ -698,24 +728,21 @@ class NoteEditorState extends State<NoteEditor> {
         child: RepaintBoundary(child: CustomPaint(size: size, painter: InkPainter(strokes))),
       );
 
-  /// Over the whole canvas while drawing, so nothing under it reacts.
-  Widget _inkCapture() => MouseRegion(
-        cursor: SystemMouseCursors.precise,
-        child: Listener(
-          onPointerDown: _penDown,
-          onPointerMove: _penMove,
-          onPointerUp: _penUp,
-          onPointerCancel: _penUp,
-          // Wins over the scrolling, which would also follow a stylus.
-          child: RawGestureDetector(
-            behavior: HitTestBehavior.opaque,
-            gestures: {
-              EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
-                () => EagerGestureRecognizer(supportedDevices: _pens),
-                (_) {},
-              ),
-            },
-          ),
+  /// Around the scrolling, whose content is deaf to the stylus while a palm moves it.
+  Widget _inkCapture(Widget child) => Listener(
+        onPointerDown: _penDown,
+        onPointerMove: _penMove,
+        onPointerUp: _penUp,
+        onPointerCancel: _penUp,
+        // Wins over the scrolling and the text, which would also follow a stylus.
+        child: RawGestureDetector(
+          gestures: {
+            EagerGestureRecognizer: GestureRecognizerFactoryWithHandlers<EagerGestureRecognizer>(
+              EagerGestureRecognizer.new,
+              (r) => r.supportedDevices = _pens,
+            ),
+          },
+          child: child,
         ),
       );
 
@@ -781,7 +808,7 @@ class NoteEditorState extends State<NoteEditor> {
                       borderRadius: BorderRadius.circular(5),
                     ),
                     child: Opacity(
-                      opacity: hovered ? 1 : 0,
+                      opacity: hovered || isTouch ? 1 : 0,
                       child: Text('⋮⋮', style: theme.text(12, color: theme.tertiary)),
                     ),
                   ),
@@ -975,7 +1002,7 @@ class NoteEditorState extends State<NoteEditor> {
             ),
           ),
           Opacity(
-            opacity: hovered ? 1 : 0,
+            opacity: hovered || isTouch ? 1 : 0,
             child: Wrap(spacing: 2, children: [
               button('+ Fila', () => _setRows(id, [...rows, List.filled(cols, '')])),
               button('+ Columna', () => _setRows(id, [for (final r in rows) [...r, '']])),
@@ -1029,11 +1056,28 @@ class NoteEditorState extends State<NoteEditor> {
           // Not the trackpad: two fingers here scroll the canvas.
           supportedDevices: const {PointerDeviceKind.mouse, PointerDeviceKind.touch, PointerDeviceKind.stylus},
           dragStartBehavior: DragStartBehavior.down,
-          onPanStart: (d) => _drag = (box, d.globalPosition),
+          onPanStart: (d) {
+            // The box's padding is part of the child, so its size is the bottom right corner.
+            final boxes = (_boxesKey.currentContext!.findRenderObject()! as RenderStack).getChildrenAsList();
+            final corner = boxes[note.boxes.indexWhere((x) => x.id == box.id)].size;
+            final area = Rect.fromLTRB(box.x, box.y, corner.width, corner.height);
+            _drag = (
+              box,
+              d.globalPosition,
+              note.strokes,
+              {for (final s in note.strokes) if (area.contains(s.bounds.center)) s},
+            );
+          },
           onPanUpdate: (d) {
-            final (start, from) = _drag!;
+            final (start, from, strokes, carried) = _drag!;
             final i = note.boxes.indexWhere((x) => x.id == box.id);
-            if (i >= 0) setState(() => note.boxes[i] = change(start, d.globalPosition - from));
+            if (i < 0) return;
+            setState(() {
+              final now = note.boxes[i] = change(start, d.globalPosition - from);
+              final by = Offset(now.x - start.x, now.y - start.y);
+              note.strokes =
+                  by == Offset.zero ? strokes : [for (final s in strokes) carried.contains(s) ? s.shift(by) : s];
+            });
           },
           onPanEnd: (_) => end(),
           child: child,
@@ -1090,7 +1134,7 @@ class NoteEditorState extends State<NoteEditor> {
                         'Mover caja',
                         SystemMouseCursors.move,
                         (b, by) => b.copyWith(x: max(0, b.x + by.dx), y: max(0, b.y + by.dy)),
-                        ColoredBox(color: hovered ? theme.hover : Colors.transparent),
+                        ColoredBox(color: hovered || isTouch ? theme.hover : Colors.transparent),
                       ),
                     ),
                     Positioned(
@@ -1161,7 +1205,8 @@ class NoteEditorState extends State<NoteEditor> {
     );
     return Stack(fit: StackFit.passthrough, children: [
       page,
-      if (_tool != Tool.text) Positioned.fill(child: _inkCapture()),
+      // While drawing, nothing under it reacts.
+      if (_pen.tool != Tool.text) const Positioned.fill(child: MouseRegion(cursor: SystemMouseCursors.precise)),
     ]);
   }
 
@@ -1174,11 +1219,17 @@ class NoteEditorState extends State<NoteEditor> {
           bottom: 12,
           child: Center(
             heightFactor: 1,
-            child: InkBar(
-              tool: _tool,
-              color: _color,
-              onTool: _setTool,
-              onColor: (c) => setState(() => _color = c),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              clipBehavior: Clip.none,
+              child: InkBar(
+                tool: _pen.tool,
+                color: _pen.color,
+                onTool: _setTool,
+                onColor: (c) => setState(() => _pen.color = c),
+                onUndo: _undo.isEmpty ? null : undo,
+                onRedo: _redo.isEmpty ? null : redo,
+              ),
             ),
           ),
         ),
@@ -1189,14 +1240,15 @@ class NoteEditorState extends State<NoteEditor> {
           for (final b in note.boxes) b.x + b.w,
           for (final s in note.strokes) s.bounds.right,
         ].fold(Box.first.w, max);
+        final still = _PenPhysics(() => _penAt != null);
         // The two-dimensional scrollable brings no scrollbars of its own.
         return Scrollbar(
           controller: _vertical,
           child: Scrollbar(
             controller: _horizontal,
-            child: TwoDimensionalScrollable(
-              horizontalDetails: ScrollableDetails.horizontal(controller: _horizontal),
-              verticalDetails: ScrollableDetails.vertical(controller: _vertical),
+            child: _inkCapture(TwoDimensionalScrollable(
+              horizontalDetails: ScrollableDetails.horizontal(controller: _horizontal, physics: still),
+              verticalDetails: ScrollableDetails.vertical(controller: _vertical, physics: still),
               diagonalDragBehavior: DiagonalDragBehavior.free,
               viewportBuilder: (context, vertical, horizontal) => Viewport(
                 axisDirection: AxisDirection.right,
@@ -1213,7 +1265,7 @@ class NoteEditorState extends State<NoteEditor> {
                   ),
                 ],
               ),
-            ),
+            )),
           ),
         );
       });

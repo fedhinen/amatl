@@ -15,6 +15,7 @@ late Directory dir;
 String? clipboard;
 
 final onMac = TargetPlatformVariant.only(TargetPlatform.macOS);
+final onAndroid = TargetPlatformVariant.only(TargetPlatform.android);
 
 Note stored(String id) => loadAll(dir).firstWhere((n) => n.id == id);
 List<(Kind, String)> blocks([String id = 'a']) => [for (final b in stored(id).blocks) (b.kind, b.text)];
@@ -67,6 +68,21 @@ Future<void> open(WidgetTester t, List<(Kind, String)> blocks) async {
   await t.pump();
   controller(t).selection = TextSelection.collapsed(offset: controller(t).text.length);
   await t.pump(kDoubleTapTimeout);
+}
+
+/// Tap a button by its label.
+Future<void> tool(WidgetTester t, String label) async {
+  await t.tap(find.bySemanticsLabel(label));
+  await t.pump();
+}
+
+/// Press, move in two steps and release.
+Future<void> draw(WidgetTester t, Offset from, Offset to, [PointerDeviceKind kind = PointerDeviceKind.mouse]) async {
+  final pen = await t.startGesture(from, kind: kind);
+  await pen.moveTo((from + to) / 2);
+  await pen.moveTo(to);
+  await pen.up();
+  await t.pump();
 }
 
 /// Row of a bloc, section or page.
@@ -420,28 +436,15 @@ void main() {
 
   testWidgets('strokes are drawn over the text, erased whole, and undone one by one', (t) async {
     await open(t, [(Kind.text, 'hola')]);
-    Future<void> tool(String label) async {
-      await t.tap(find.bySemanticsLabel(label));
-      await t.pump();
-    }
-
-    Future<void> draw(Offset from, Offset to, [PointerDeviceKind kind = PointerDeviceKind.mouse]) async {
-      final pen = await t.startGesture(from, kind: kind);
-      await pen.moveTo((from + to) / 2);
-      await pen.moveTo(to);
-      await pen.up();
-      await t.pump();
-    }
-
     final box = t.getRect(find.byKey(const ValueKey(0)));
-    await tool('Trazo sólido');
-    await draw(box.topLeft + const Offset(50, 6), box.topLeft + const Offset(250, 6)); // over the move strip
-    await tool('Trazo punteado');
-    await tool('Verde');
-    await draw(const Offset(600, 400), const Offset(800, 400), PointerDeviceKind.stylus);
+    await tool(t, 'Trazo sólido');
+    await draw(t, box.topLeft + const Offset(50, 6), box.topLeft + const Offset(250, 6)); // over the move strip
+    await tool(t, 'Trazo punteado');
+    await tool(t, 'Verde');
+    await draw(t, const Offset(600, 400), const Offset(800, 400), PointerDeviceKind.stylus);
     await t.tapAt(const Offset(600, 500), kind: PointerDeviceKind.mouse);
     await t.pump();
-    await draw(const Offset(600, 300), const Offset(800, 300), PointerDeviceKind.touch); // a palm: scrolls
+    await draw(t, const Offset(600, 300), const Offset(800, 300), PointerDeviceKind.touch); // a palm: scrolls
     await t.pumpAndSettle();
     expect([for (final s in stored('a').strokes) (s.color, s.dotted, s.points.length)],
         [(graphite, false, 3), (6, true, 3), (6, true, 1)]);
@@ -450,8 +453,8 @@ void main() {
     expect(t.stateList<EditableTextState>(find.byType(EditableText)).any((s) => s.widget.focusNode.hasFocus), false);
 
     // Fast across the second one: no event falls on it.
-    await tool('Borrar trazos');
-    await draw(const Offset(700, 340), const Offset(700, 470));
+    await tool(t, 'Borrar trazos');
+    await draw(t, const Offset(700, 340), const Offset(700, 470));
     expect([for (final s in stored('a').strokes) s.points.length], [3, 1]);
     await press(t, LogicalKeyboardKey.keyZ, meta: true);
     expect(stored('a').strokes.length, 3);
@@ -470,12 +473,126 @@ void main() {
     await t.pump();
     expect(t.getTopLeft(title).dx, lessThan(before - 20));
 
-    await tool('Escribir texto');
+    await tool(t, 'Escribir texto');
     await t.tapAt(const Offset(600, 400)); // the ink lets clicks through
     await t.pump(kDoubleTapTimeout);
     await type(t, 'nota');
     expect(blocks(), [(Kind.text, 'hola'), (Kind.text, 'nota')]);
     expect(stored('a').strokes.length, 3);
+  }, variant: onMac);
+
+  testWidgets('a box takes along the strokes centered on it, in one undo', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    await tool(t, 'Trazo sólido');
+    final box = t.getRect(find.byKey(const ValueKey(0)));
+    await draw(t, box.topLeft + const Offset(50, 20), box.topLeft + const Offset(150, 20));
+    await draw(t, const Offset(600, 500), const Offset(700, 500));
+    await tool(t, 'Escribir texto');
+    final [inside, outside] = [for (final s in stored('a').strokes) s.points];
+
+    // Up and left it stops at the edge, and the stroke with it.
+    await draw(t, box.topCenter + const Offset(0, 6), box.topCenter + const Offset(100, 66));
+    await draw(t, box.topCenter + const Offset(100, 66), box.topCenter + const Offset(-50, 66));
+    expect(stored('a').boxes, const [Box(0, 0, 60, 668)]);
+    expect([for (final s in stored('a').strokes) s.points], [
+      [for (final p in inside) p + const Offset(0, 60)],
+      outside,
+    ]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').boxes, [Box.first]);
+    expect([for (final s in stored('a').strokes) s.points], [inside, outside]);
+
+    await draw(t, box.topRight + const Offset(-4, 20), box.topRight + const Offset(-204, 20));
+    expect(stored('a').boxes.single.w, 468);
+    expect([for (final s in stored('a').strokes) s.points], [inside, outside]);
+  }, variant: onMac);
+
+  testWidgets('tool and color stay when changing page; the bar undoes', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    await tool(t, 'Trazo punteado');
+    await tool(t, 'Verde');
+    await t.tap(row('b'));
+    await t.pump();
+    await draw(t, const Offset(600, 400), const Offset(700, 400));
+    expect([for (final s in stored('b').strokes) (s.color, s.dotted)], [(6, true)]);
+    await tool(t, 'Deshacer');
+    expect(stored('b').strokes, isEmpty);
+    await tool(t, 'Deshacer'); // nothing left: does nothing
+    await tool(t, 'Rehacer');
+    expect(stored('b').strokes.length, 1);
+  }, variant: onMac);
+
+  testWidgets('a stylus draws with the text tool, and the palm does not scroll', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final title = find.descendant(of: find.byType(NoteEditor), matching: find.text('A'));
+    final at = t.getTopLeft(title);
+    // The palm lands first, already scrolling, and keeps moving with the pen.
+    final palm = await t.startGesture(const Offset(900, 600), kind: PointerDeviceKind.touch);
+    await palm.moveBy(const Offset(-40, 0));
+    await palm.moveBy(const Offset(-40, 0));
+    await t.pump();
+    final scrolled = t.getTopLeft(title);
+    expect(scrolled.dx, lessThan(at.dx));
+    final pen = await t.startGesture(t.getCenter(find.text('hola')), kind: PointerDeviceKind.stylus);
+    final late = await t.startGesture(const Offset(800, 600), pointer: 99, kind: PointerDeviceKind.touch);
+    for (var i = 0; i < 4; i++) {
+      await pen.moveBy(const Offset(20, 0));
+      await palm.moveBy(const Offset(-20, 0));
+      await late.moveBy(const Offset(-20, 0));
+      await t.pump();
+    }
+    await palm.up();
+    await late.up();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(t.getTopLeft(title), scrolled);
+    await pen.up();
+    await t.pump();
+    expect(stored('a').strokes.single.points.length, 5);
+
+    // The next finger does scroll, and never draws.
+    await draw(t, const Offset(900, 600), const Offset(1000, 600), PointerDeviceKind.touch);
+    await t.pumpAndSettle();
+    expect(t.getTopLeft(title).dx, greaterThan(scrolled.dx));
+    expect(stored('a').strokes.length, 1);
+  }, variant: onAndroid);
+
+  testWidgets('Enter on the on-screen keyboard makes a block; the row menu shows without hover', (t) async {
+    await open(t, [(Kind.text, 'uno')]);
+    await t.testTextInput.receiveAction(TextInputAction.next);
+    await t.pump();
+    await type(t, 'dos');
+    expect(blocks(), [(Kind.text, 'uno'), (Kind.text, 'dos')]);
+    final dots = find.descendant(of: row('a'), matching: find.text('⋯'));
+    expect(t.widget<Opacity>(find.ancestor(of: dots, matching: find.byType(Opacity)).first).opacity, 1);
+  }, variant: onAndroid);
+
+  testWidgets('a heavy page is saved after a pause or on hiding, and stays deleted', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    save(dir, stored('a')..strokes = [for (var i = 0; i < heavyPage; i++) Stroke(0, [Offset(700, i * 1.0)])]);
+    await t.pumpWidget(const SizedBox());
+    await t.pumpWidget(AmatlApp(dir: dir));
+    await tool(t, 'Trazo sólido');
+    int saved() => stored('a').strokes.length - heavyPage;
+
+    await draw(t, const Offset(600, 400), const Offset(700, 400));
+    expect(saved(), 0);
+    await t.pump(const Duration(seconds: 1));
+    expect(saved(), 1);
+
+    await draw(t, const Offset(600, 450), const Offset(700, 450));
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.hidden]) {
+      t.binding.handleAppLifecycleStateChanged(s);
+    }
+    expect(saved(), 2);
+    for (final s in [AppLifecycleState.inactive, AppLifecycleState.resumed]) {
+      t.binding.handleAppLifecycleStateChanged(s);
+    }
+
+    await draw(t, const Offset(600, 500), const Offset(700, 500));
+    await menu(t, 'a', 'Eliminar página');
+    await t.pump(const Duration(seconds: 2));
+    expect(loadAll(dir).map((n) => n.id), ['b']);
   }, variant: onMac);
 
   testWidgets('new note takes the focus; delete from the row menu', (t) async {

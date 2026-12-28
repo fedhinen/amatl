@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'model.dart';
 import 'theme.dart' as theme;
+import 'widgets.dart';
 
 /// Keys the editor handles; up/down are sent only on the first/last visual line.
 enum FieldKey { enter, backspaceAtStart, up, down, tab, shiftTab, escape }
@@ -266,7 +267,12 @@ class BlockField extends StatelessWidget {
           // The style's height already fixes the line; a strut would push the text below its center.
           strutStyle: StrutStyle.disabled,
           maxLines: null,
-          keyboardType: TextInputType.multiline,
+          // An on-screen Enter comes as an action, not as a key; a multiline keyboard would type a line break.
+          keyboardType: isTouch ? TextInputType.text : TextInputType.multiline,
+          textInputAction: isTouch ? TextInputAction.next : null,
+          onEditingComplete: isTouch ? () => onKey(FieldKey.enter) : null,
+          // The stylus draws.
+          stylusHandwritingEnabled: false,
           // Enter splits blocks before it gets here; a line break from dictation becomes a space.
           inputFormatters: [FilteringTextInputFormatter.deny('\n', replacementString: ' ')],
           autocorrect: false,

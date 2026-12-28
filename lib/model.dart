@@ -1,4 +1,4 @@
-import 'dart:ui' show Offset, Rect, Size;
+import 'dart:ui' show Offset, Path, Rect, Size;
 
 import 'package:flutter/foundation.dart';
 
@@ -330,6 +330,28 @@ class Stroke {
   late final Rect bounds = points.fold(
       points.first & Size.zero, (r, p) => r.expandToInclude(p & Size.zero));
 
+  Stroke shift(Offset by) => Stroke(color, [for (final p in points) p + by], dotted: dotted);
+
+  /// What is painted. Kept, like the bounds and the text of the points: a page repaints and saves all its strokes at once.
+  late final Path path = () {
+    final p = points;
+    // Curves between the midpoints, so the corners at the points don't show.
+    final path = Path()..moveTo(p.first.dx, p.first.dy);
+    for (var i = 1; i < p.length - 1; i++) {
+      final mid = (p[i] + p[i + 1]) / 2;
+      path.quadraticBezierTo(p[i].dx, p[i].dy, mid.dx, mid.dy);
+    }
+    return path..lineTo(p.last.dx, p.last.dy);
+  }();
+
+  static const _dotGap = 6.0;
+
+  /// The path as evenly spaced dots.
+  late final List<Offset> dots = [
+    for (final m in path.computeMetrics())
+      for (var at = 0.0; at <= m.length; at += _dotGap) m.getTangentForOffset(at)!.position,
+  ];
+
   /// Whether any part of it is within `radius` of `p`.
   bool touches(Offset p, double radius) {
     if (!bounds.inflate(radius).contains(p)) return false;
@@ -354,10 +376,13 @@ class Stroke {
   }
 
   /// Points go in one string: as a list, the indented file would have a line per number.
+  late final String _points =
+      [for (final p in points) '${p.dx.toStringAsFixed(1)} ${p.dy.toStringAsFixed(1)}'].join(' ');
+
   Map<String, dynamic> toJson() => {
         'color': color,
         'dotted': dotted,
-        'points': [for (final p in points) '${p.dx.toStringAsFixed(1)} ${p.dy.toStringAsFixed(1)}'].join(' '),
+        'points': _points,
       };
 }
 

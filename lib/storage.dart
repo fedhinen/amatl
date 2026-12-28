@@ -2,10 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'model.dart';
 
-Directory notesDir() => Directory('${Platform.environment['HOME'] ?? ''}/Library/Application Support/amatl/notes');
+Future<Directory> notesDir() async => Directory(Platform.isAndroid
+    ? '${(await getApplicationSupportDirectory()).path}/notes'
+    : '${Platform.environment['HOME'] ?? ''}/Library/Application Support/amatl/notes');
 
 const _blocsFile = 'blocs.json';
 

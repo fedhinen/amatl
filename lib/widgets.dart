@@ -1,7 +1,11 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'theme.dart' as theme;
+
+/// Fingers and an on-screen keyboard: nothing to hover with, nor keys to press.
+bool get isTouch => defaultTargetPlatform == TargetPlatform.android;
 
 /// Rebuilds its child with whether the pointer is over it.
 class Hover extends StatefulWidget {
@@ -288,7 +292,15 @@ class _DragRowState extends State<DragRow> {
         onLeave: (_) => setState(() => _drop = null),
         onAcceptWithDetails: _accept,
         builder: (_, _, _) => Stack(fit: StackFit.passthrough, children: [
-          if (widget.id case final id?)
+          if (widget.id case final id? when isTouch)
+            // A plain drag must scroll the list.
+            LongPressDraggable<String>(
+              data: id,
+              dragAnchorStrategy: pointerDragAnchorStrategy,
+              feedback: dragGhost(widget.label),
+              child: widget.child,
+            )
+          else if (widget.id case final id?)
             Draggable<String>(
               data: id,
               dragAnchorStrategy: pointerDragAnchorStrategy,

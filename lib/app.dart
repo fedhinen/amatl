@@ -1,13 +1,19 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
+import 'ink.dart';
 import 'model.dart';
 import 'storage.dart' as storage;
 import 'theme.dart' as theme;
 import 'widgets.dart';
+
+/// Pages with this many strokes are saved after a pause: writing them takes long enough to notice.
+const heavyPage = 500;
 
 class AmatlApp extends StatefulWidget {
   final Directory dir;
@@ -25,6 +31,13 @@ class _AmatlAppState extends State<AmatlApp> {
   late String _section;
   late String? _selected;
   var _editor = GlobalKey<NoteEditorState>();
+  final _pen = Pen();
+
+  /// Heavy pages with changes not on disk, since when, and the wait to write them.
+  final _unsaved = <String>{};
+  int _unsavedSince = 0;
+  Timer? _saveTimer;
+  late final AppLifecycleListener _lifecycle;
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
   String? _menuFor;
@@ -48,10 +61,19 @@ class _AmatlAppState extends State<AmatlApp> {
     }
     _selected = _notes.firstOrNull?.id;
     _section = _notes.firstOrNull?.section ?? first;
+    _lifecycle = AppLifecycleListener(
+      onHide: () => setState(_flush),
+      onExitRequested: () async {
+        _flush();
+        return AppExitResponse.exit;
+      },
+    );
   }
 
   @override
   void dispose() {
+    _flush();
+    _lifecycle.dispose();
     _search.dispose();
     _searchFocus.dispose();
     super.dispose();
@@ -108,7 +130,7 @@ class _AmatlAppState extends State<AmatlApp> {
     });
   }
 
-  // shortcut: saves the whole note on every keystroke; debounce if notes get large.
+  // shortcut: writes the whole note on every change, on the UI thread; if heavy pages still stutter, use an isolate.
   void _save(Note note) => setState(() {
         final i = _notes.indexWhere((n) => n.id == note.id);
         // The editor's copies, undo history included, may predate a move.
@@ -121,16 +143,40 @@ class _AmatlAppState extends State<AmatlApp> {
             ..parent = parent
             ..order = order;
         }
-        _try('No se pudo guardar la página', () => storage.save(widget.dir, note));
+        if (note.strokes.length >= heavyPage) {
+          _saveSoon(note.id);
+        } else if (_write(note)) {
+          _unsaved.remove(note.id);
+        }
         i < 0 ? _notes.insert(0, note) : _notes[i] = note;
         _notes.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       });
+
+  bool _write(Note note) => _try('No se pudo guardar la página', () => storage.save(widget.dir, note));
+
+  /// Writes page `id` after 1 s without changes, or 10 s after the first one.
+  void _saveSoon(String id) {
+    final now = nowMillis();
+    if (_unsaved.isEmpty) _unsavedSince = now;
+    _unsaved.add(id);
+    _saveTimer?.cancel();
+    final wait = (_unsavedSince + 10000 - now).clamp(0, 1000);
+    _saveTimer = Timer(Duration(milliseconds: wait), () => setState(_flush));
+  }
+
+  /// Writes what is waiting. A page deleted meanwhile is skipped; one that fails keeps waiting.
+  void _flush() {
+    _saveTimer?.cancel();
+    _unsaved.removeWhere((id) => switch (_note(id)) { null => true, final note => _write(note) });
+  }
 
   void _newNote({String parent = ''}) {
     _menuFor = null;
     final note = Note.create()..parent = parent;
     _save(note);
     _select(note.id);
+    // While drawing, the title can't be reached and the keyboard would be in the way.
+    if (_pen.tool != Tool.text) return;
     WidgetsBinding.instance.addPostFrameCallback((_) => _editor.currentState?.focusTitle());
   }
 
@@ -356,7 +402,7 @@ class _AmatlAppState extends State<AmatlApp> {
           child: child!,
         ),
         home: Scaffold(
-          body: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          body: SafeArea(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             _blocsColumn(),
             _pagesColumn(),
             Expanded(
@@ -365,7 +411,7 @@ class _AmatlAppState extends State<AmatlApp> {
                 Expanded(child: _content()),
               ]),
             ),
-          ]),
+          ])),
         ),
       );
 
@@ -390,6 +436,7 @@ class _AmatlAppState extends State<AmatlApp> {
       onChanged: _save,
       onOpen: _select,
       onCreate: _save,
+      pen: _pen,
     );
   }
 
@@ -639,7 +686,7 @@ class _AmatlAppState extends State<AmatlApp> {
             onTapOutside: open ? (_) => setState(() => _menuFor = null) : null,
             child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
               Opacity(
-                opacity: hovered || open ? 1 : 0,
+                opacity: hovered || open || isTouch ? 1 : 0,
                 child: Tap(
                   label: 'Más acciones',
                   width: 20,

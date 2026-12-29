@@ -32,9 +32,21 @@ const _strip = 12.0;
 const _edge = 8.0;
 const _boxWidth = 360.0;
 
+/// Air between the text of a box and its strip and right edge. Boxes are drawn this much larger, up and
+/// to the right, so the text of saved pages stays under the strokes drawn over it.
+const _pad = 12.0;
+
+/// Fingers need more to hold: the strip that moves a box takes the air under it, and the handle of a
+/// block, the start of its text.
+double get _grip => isTouch ? _strip + _pad : _strip;
+const _touchHandle = 32.0;
+
 /// How close to a stroke the eraser or the selection takes it, and to a handle.
 const _eraser = 8.0;
 const _handle = 12.0;
+
+/// A second finger this soon after the first means both scroll; later, it is a palm.
+const _scrollTime = Duration(milliseconds: 300);
 
 /// Holding the pen this long within this distance corrects the stroke.
 const _holdTime = Duration(milliseconds: 500);
@@ -253,8 +265,16 @@ class NoteEditorState extends State<NoteEditor> {
   /// Last point of the drawing or erasing under way, if any.
   Offset? _penAt;
 
-  /// Where the drawing under way started.
+  /// Where and when the drawing under way started, and its pointer.
   Offset _penFrom = Offset.zero;
+  Duration _penSince = Duration.zero;
+  int? _penId;
+
+  /// Fingers on the page while they can draw.
+  final _fingers = <int>{};
+
+  /// Fingers aim worse: they reach twice as far.
+  int get _reach => _fingers.contains(_penId) ? 2 : 1;
 
   /// Runs while the pen rests at `_restAt`, to correct the stroke.
   Timer? _hold;
@@ -663,7 +683,7 @@ class NoteEditorState extends State<NoteEditor> {
     // The box's padding is part of the child, so its size is the bottom right corner.
     final boxes = (_boxesKey.currentContext!.findRenderObject()! as RenderStack).getChildrenAsList();
     final corner = boxes[note.boxes.indexWhere((x) => x.id == box.id)].size;
-    final area = Rect.fromLTRB(box.x, box.y, corner.width, corner.height);
+    final area = Rect.fromLTRB(box.x, box.y - _pad, corner.width, corner.height - _pad);
     return {for (final s in note.strokes) if (area.contains(s.bounds.center)) s};
   }
 
@@ -693,7 +713,8 @@ class NoteEditorState extends State<NoteEditor> {
     _focusBlock(note.boxEnd(box) - 1);
   }
 
-  Offset _toCanvas(Offset global) => (_boxesKey.currentContext!.findRenderObject()! as RenderBox).globalToLocal(global);
+  Offset _toCanvas(Offset global) =>
+      (_boxesKey.currentContext!.findRenderObject()! as RenderBox).globalToLocal(global) - const Offset(0, _pad);
 
   /// Add a box whose first line of text is at this point of the window; the caller fills it.
   int _addBox(Offset global) {
@@ -713,10 +734,11 @@ class NoteEditorState extends State<NoteEditor> {
 
   // ---- Ink
 
-  /// Fingers are left out: they scroll, and a palm resting on a tablet must not draw.
-  /// A stylus draws whatever the tool.
-  Set<PointerDeviceKind> get _pens =>
-      {PointerDeviceKind.stylus, if (_pen.tool != Tool.text) PointerDeviceKind.mouse};
+  /// A stylus draws whatever the tool. With the text tool, fingers scroll.
+  Set<PointerDeviceKind> get _pens => {
+        PointerDeviceKind.stylus,
+        if (_pen.tool != Tool.text) ...[PointerDeviceKind.mouse, if (_pen.fingers) PointerDeviceKind.touch],
+      };
 
   void _setTool(Tool tool) => setState(() {
         _pen.tool = tool;
@@ -732,7 +754,19 @@ class NoteEditorState extends State<NoteEditor> {
 
   void _penDown(PointerDownEvent e) {
     if (!_pens.contains(e.kind) || e.buttons & kPrimaryButton == 0) return;
+    if (e.kind == PointerDeviceKind.touch) {
+      _fingers.add(e.pointer);
+      if (_fingers.length > 1 && _fingers.contains(_penId) && e.timeStamp - _penSince < _scrollTime) _dropInk();
+      if (_fingers.length > 1) return;
+    } else if (e.kind == PointerDeviceKind.stylus && _pen.fingers) {
+      if (_fingers.contains(_penId)) _dropInk();
+      _fingers.clear();
+      setState(() => _pen.fingers = false);
+    }
+    if (_penAt != null) return;
     if (_pen.tool == Tool.text) _setTool(_pen.stroke);
+    _penId = e.pointer;
+    _penSince = e.timeStamp;
     final p = _penAt = _penFrom = _toCanvas(e.position);
     // Ends any scrolling under way.
     for (final c in [_horizontal, _vertical]) {
@@ -751,7 +785,10 @@ class NoteEditorState extends State<NoteEditor> {
 
   void _penMove(PointerMoveEvent e) {
     final from = _penAt;
-    if (from == null || !_pens.contains(e.kind)) return;
+    if (from == null && _fingers.length > 1 && _fingers.contains(e.pointer)) {
+      return _scrollBy(e.delta / _fingers.length.toDouble());
+    }
+    if (from == null || e.pointer != _penId) return;
     final p = _toCanvas(e.position);
     if ((p - from).distance < 2) return;
     _penAt = p;
@@ -770,9 +807,31 @@ class NoteEditorState extends State<NoteEditor> {
     }
   }
 
+  /// Move the page with the fingers: the drawing keeps them from the scrolling.
+  // shortcut: it stops when the fingers lift; hand the drag to the scroll positions if a fling is missed.
+  void _scrollBy(Offset by) {
+    for (final (c, d) in [(_horizontal, by.dx), (_vertical, by.dy)]) {
+      c.jumpTo((c.offset - d).clamp(c.position.minScrollExtent, c.position.maxScrollExtent));
+    }
+  }
+
+  /// Forget the drawing, erasing or dragging under way, as if it had not started.
+  void _dropInk() {
+    if (_penAt == null) return;
+    _hold?.cancel();
+    _penAt = null;
+    _ink.value = null;
+    setState(() {
+      note.strokes = _saved.strokes;
+      if (_grab case (final was, _)) _chosen = was;
+      _grab = null;
+    });
+  }
+
   void _penUp(PointerEvent e) {
     final at = _penAt;
-    if (at == null || !_pens.contains(e.kind)) return;
+    _fingers.remove(e.pointer);
+    if (at == null || e.pointer != _penId) return;
     _hold?.cancel();
     _penAt = null;
     _grab = null;
@@ -827,13 +886,13 @@ class NoteEditorState extends State<NoteEditor> {
   void _select(Offset p) => setState(() {
         final now = _selected;
         // Shorter on small strokes, to leave room to move them.
-        final reach = now == null ? 0.0 : (now.bounds.longestSide / 4).clamp(4.0, _handle);
+        final reach = now == null ? 0.0 : (now.bounds.longestSide / 4).clamp(4.0, _handle * _reach);
         final handle = now?.handles.indexWhere((h) => (h - p).distance <= reach) ?? -1;
         if (handle >= 0) {
           _grab = (now!, handle);
           return;
         }
-        _chosen = note.strokes.where((s) => s.touches(p, _eraser)).lastOrNull ??
+        _chosen = note.strokes.where((s) => s.touches(p, _eraser * _reach)).lastOrNull ??
             (now != null && now.bounds.contains(p) ? now : null);
         _grab = _chosen == null ? null : (_chosen!, null);
       });
@@ -857,7 +916,7 @@ class NoteEditorState extends State<NoteEditor> {
     final steps = ((b - a).distance / _eraser).ceil();
     final left = [
       for (final s in note.strokes)
-        if (!Iterable<int>.generate(steps + 1).any((i) => s.touches(Offset.lerp(a, b, steps == 0 ? 0 : i / steps)!, _eraser))) s,
+        if (!Iterable<int>.generate(steps + 1).any((i) => s.touches(Offset.lerp(a, b, steps == 0 ? 0 : i / steps)!, _eraser * _reach))) s,
     ];
     if (left.length < note.strokes.length) setState(() => note.strokes = left);
   }
@@ -931,25 +990,32 @@ class NoteEditorState extends State<NoteEditor> {
           Positioned(
             left: b.indent * _indent,
             top: top,
+            bottom: isTouch ? 0 : null,
+            width: isTouch ? _touchHandle : null,
             child: Draggable<int>(
               data: b.id,
+              // Taps go through to the text.
+              hitTestBehavior: isTouch ? HitTestBehavior.translucent : HitTestBehavior.deferToChild,
               dragAnchorStrategy: pointerDragAnchorStrategy,
               feedback: dragGhost(label),
               child: Semantics(
                 label: 'Mover bloque',
-                child: Hover(
-                  cursor: SystemMouseCursors.grab,
-                  builder: (onHandle) => Container(
-                    width: _gutter,
-                    height: lineHeight,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: onHandle ? theme.hover : null,
-                      borderRadius: BorderRadius.circular(5),
-                    ),
-                    child: Opacity(
-                      opacity: hovered || isTouch ? 1 : 0,
-                      child: Text('⋮⋮', style: theme.text(12, color: theme.tertiary)),
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Hover(
+                    cursor: SystemMouseCursors.grab,
+                    builder: (onHandle) => Container(
+                      width: _gutter,
+                      height: lineHeight,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: onHandle ? theme.hover : null,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Opacity(
+                        opacity: hovered || isTouch ? 1 : 0,
+                        child: Text('⋮⋮', style: theme.text(isTouch ? 16 : 12, color: theme.tertiary)),
+                      ),
                     ),
                   ),
                 ),
@@ -1221,7 +1287,7 @@ class NoteEditorState extends State<NoteEditor> {
         key: ValueKey(box.id),
         padding: EdgeInsets.only(left: box.x, top: box.y),
         child: SizedBox(
-          width: box.w,
+          width: box.w + _pad,
           child: DragTarget<int>(
             onAcceptWithDetails: (d) => _moveBlock(d.data, null, box: box.id),
             // Clicks between the blocks must not reach the canvas.
@@ -1237,9 +1303,9 @@ class NoteEditorState extends State<NoteEditor> {
                   ),
                   child: Stack(children: [
                     Padding(
-                      padding: const EdgeInsets.only(right: _edge),
+                      padding: const EdgeInsets.only(right: _edge + _pad),
                       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                        const SizedBox(height: _strip),
+                        const SizedBox(height: _strip + _pad),
                         for (final i in visible)
                           if (note.blocks[i].box == box.id) _block(i),
                         MouseRegion(
@@ -1259,13 +1325,24 @@ class NoteEditorState extends State<NoteEditor> {
                       left: 0,
                       right: 0,
                       top: 0,
-                      height: _strip,
+                      height: _grip,
                       child: _dragHandle(
                         box,
                         'Mover caja',
                         SystemMouseCursors.move,
                         (b, by) => b.copyWith(x: max(0, b.x + by.dx), y: max(0, b.y + by.dy)),
-                        ColoredBox(color: hovered || isTouch ? theme.hover : Colors.transparent),
+                        ColoredBox(
+                          color: hovered || isTouch ? theme.hover : Colors.transparent,
+                          child: isTouch
+                              ? Center(
+                                  child: Container(
+                                    width: 32,
+                                    height: 4,
+                                    decoration: BoxDecoration(color: theme.tertiary, borderRadius: BorderRadius.circular(2)),
+                                  ),
+                                )
+                              : null,
+                        ),
                       ),
                     ),
                     Positioned(
@@ -1274,7 +1351,7 @@ class NoteEditorState extends State<NoteEditor> {
                       child: Tap(
                         label: 'Eliminar caja',
                         width: isTouch ? 44 : 24,
-                        height: _strip,
+                        height: _grip,
                         alignment: Alignment.center,
                         hoverColor: theme.dangerSoft,
                         onTap: () => _deleteBox(box),
@@ -1288,7 +1365,7 @@ class NoteEditorState extends State<NoteEditor> {
                     ),
                     Positioned(
                       right: 0,
-                      top: _strip,
+                      top: _grip,
                       bottom: 0,
                       width: _edge,
                       child: _dragHandle(
@@ -1344,10 +1421,15 @@ class NoteEditorState extends State<NoteEditor> {
               // Not positioned, so the canvas grows with them.
               Stack(key: _boxesKey, children: [
                 for (final b in note.boxes) _box(b, visible),
-                _paper(note.strokes, ink),
-                ValueListenableBuilder(valueListenable: _ink, builder: (_, s, _) => _paper([?s])),
-                if (_selected case final s?)
-                  IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: SelectionPainter(s)))),
+                Padding(
+                  padding: const EdgeInsets.only(top: _pad),
+                  child: Stack(children: [
+                    _paper(note.strokes, ink),
+                    ValueListenableBuilder(valueListenable: _ink, builder: (_, s, _) => _paper([?s])),
+                    if (_selected case final s?)
+                      IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: SelectionPainter(s)))),
+                  ]),
+                ),
               ]),
               if (widget.incoming.isNotEmpty) SizedBox(width: Box.first.w, child: _incoming()),
             ]),

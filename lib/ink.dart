@@ -19,6 +19,9 @@ class Pen {
   Tool stroke = Tool.solid;
   Shape shape = Shape.rect;
   int color = graphite;
+
+  /// Whether fingers draw too. Not once a stylus is used: its palm rests on the page.
+  bool fingers = true;
 }
 
 /// Paints strokes at their own coordinates. Give it a new list when they change.

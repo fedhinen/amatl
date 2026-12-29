@@ -526,7 +526,7 @@ void main() {
     await t.pumpAndSettle();
     expect([for (final s in stored('a').strokes) (s.color, s.dotted, s.points.length)],
         [(graphite, false, 3), (6, true, 3), (6, true, 1)]);
-    expect(stored('a').strokes.first.points, const [Offset(50, 6), Offset(150, 6), Offset(250, 6)]);
+    expect(stored('a').strokes.first.points, const [Offset(50, -6), Offset(150, -6), Offset(250, -6)]);
     expect(stored('a').boxes, [Box.first]);
     expect(t.stateList<EditableTextState>(find.byType(EditableText)).any((s) => s.widget.focusNode.hasFocus), false);
 
@@ -666,6 +666,71 @@ void main() {
     expect([for (final s in stored('a').strokes) s.points], [inside, outside]);
   }, variant: onMac);
 
+  testWidgets('a box has even margins, and its text stays where strokes expect it', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final box = t.getRect(find.byKey(const ValueKey(0)));
+    final field = t.getRect(find.byType(EditableText).last);
+    // 1 px is the border; at the top, 12 of strip, 12 of air and 1 of the block.
+    expect((field.left - box.left, box.right - field.right), (21, 21));
+    expect((field.top - box.top, box.bottom - field.bottom), (26, 13));
+    // Strokes are saved from the canvas origin, where the text has always been at (21, 14).
+    await tool(t, 'Trazo sólido');
+    await draw(t, field.topLeft, field.topLeft + const Offset(100, 0));
+    expect(stored('a').strokes.single.points.first, const Offset(21, 14));
+  }, variant: onMac);
+
+  testWidgets('the menu folds; searching opens it, and folding keeps the name being typed', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final wide = t.getSize(find.byType(NoteEditor)).width;
+    await tool(t, 'Ocultar menú');
+    expect(find.text('Blocs'), findsNothing);
+    expect(t.getSize(find.byType(NoteEditor)).width, wide + 452);
+
+    await press(t, LogicalKeyboardKey.keyK, meta: true);
+    expect(find.text('Blocs'), findsOneWidget);
+    expect(focused(t).widget.focusNode, t.widget<SearchField>(find.byType(SearchField)).focus);
+
+    await menu(t, 'general', 'Cambiar nombre');
+    await t.enterText(find.descendant(of: row('general'), matching: find.byType(EditableText)), 'Ideas');
+    await tool(t, 'Ocultar menú');
+    await t.pump();
+    await tool(t, 'Mostrar menú');
+    expect(loadBlocs(dir).single.sections.single.name, 'Ideas');
+    expect(find.byType(RenameField), findsNothing);
+  }, variant: onMac);
+
+  testWidgets('on a phone the menu floats and closes on choosing a page, outside it or going back', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    t.view.physicalSize = const Size(360, 740);
+    await t.pump();
+    final blocs = find.text('Blocs');
+    expect(blocs, findsNothing);
+    expect(t.getSize(find.byType(NoteEditor)).width, 360);
+
+    await tool(t, 'Mostrar menú');
+    expect(t.getSize(find.byType(NoteEditor)).width, 360);
+    await t.pump();
+    expect(t.testTextInput.isVisible, false);
+    await t.tap(row('general'));
+    await t.pump();
+    expect(blocs, findsOneWidget);
+    await t.tap(row('a')); // already open
+    await t.pump();
+    expect(blocs, findsNothing);
+
+    await tool(t, 'Mostrar menú');
+    await t.binding.handlePopRoute();
+    await t.pump();
+    expect(blocs, findsNothing);
+
+    t.view.physicalSize = const Size(600, 740);
+    await t.pump();
+    await tool(t, 'Mostrar menú');
+    await t.tapAt(const Offset(550, 400));
+    await t.pump();
+    expect(blocs, findsNothing);
+  }, variant: onAndroid);
+
   testWidgets('a box is deleted with its text and strokes, in one undo', (t) async {
     await open(t, [(const Kind.toggle(false), 'hola')]);
     await t.tapAt(const Offset(700, 400));
@@ -750,6 +815,102 @@ void main() {
     await t.pumpAndSettle();
     expect(t.getTopLeft(title).dx, greaterThan(scrolled.dx));
     expect(stored('a').strokes.length, 1);
+  }, variant: onAndroid);
+
+  testWidgets('a finger draws, erases, and makes and moves figures; not with the text tool', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    const touch = PointerDeviceKind.touch;
+    await draw(t, const Offset(700, 300), const Offset(800, 300), touch);
+    await t.pumpAndSettle();
+    expect(stored('a').strokes, isEmpty);
+
+    await tool(t, 'Trazo sólido');
+    await draw(t, const Offset(700, 300), const Offset(800, 300), touch);
+    expect(stored('a').strokes.single.points.length, 3);
+    await tool(t, 'Borrar trazos');
+    await draw(t, const Offset(750, 312), const Offset(760, 312), touch); // near is enough
+    expect(stored('a').strokes, isEmpty);
+    await tool(t, 'Figuras');
+    await draw(t, const Offset(700, 300), const Offset(800, 400), touch);
+    final made = stored('a').strokes.single.bounds;
+    await draw(t, const Offset(750, 350), const Offset(770, 380), touch);
+    expect(stored('a').strokes.single.bounds, made.shift(const Offset(20, 30)));
+  }, variant: onAndroid);
+
+  testWidgets('two fingers scroll while drawing and leave no trace; a late one is a palm', (t) async {
+    await open(t, [for (var i = 0; i < 24; i++) (Kind.text, 'línea $i')]);
+    final title = find.descendant(of: find.byType(NoteEditor), matching: find.text('A'));
+    final start = t.getTopLeft(title).dy;
+    Future<TestGesture> finger(Offset at, int ms) async {
+      final f = await t.createGesture(kind: PointerDeviceKind.touch);
+      await f.down(at, timeStamp: Duration(milliseconds: ms));
+      return f;
+    }
+
+    await tool(t, 'Trazo sólido');
+    await draw(t, const Offset(700, 300), const Offset(800, 300), PointerDeviceKind.touch);
+    final kept = stored('a').strokes.single.points;
+    for (final label in ['Borrar trazos', 'Trazo sólido']) {
+      await tool(t, label);
+      final before = t.getTopLeft(title).dy;
+      final one = await finger(const Offset(750, 300), 1000);
+      final two = await finger(const Offset(850, 300), 1100);
+      for (final f in [one, two, one, two]) {
+        await f.moveBy(const Offset(0, -40));
+      }
+      await one.up();
+      await two.moveBy(const Offset(0, -40)); // the one left does nothing
+      await two.up();
+      await t.pump();
+      expect(t.getTopLeft(title).dy, before - 80);
+      expect(stored('a').strokes.single.points, kept);
+      // Back, for the next one to start on the stroke.
+      final (a, b) = (await finger(const Offset(750, 220), 2000), await finger(const Offset(850, 220), 2100));
+      await a.moveBy(const Offset(0, 80));
+      await b.moveBy(const Offset(0, 80));
+      await a.up();
+      await b.up();
+      await t.pump();
+      expect(t.getTopLeft(title).dy, start);
+    }
+
+    final pen = await finger(const Offset(700, 400), 3000);
+    await pen.moveBy(const Offset(50, 0));
+    final palm = await finger(const Offset(900, 600), 3500);
+    await palm.moveBy(const Offset(0, 50));
+    await pen.moveBy(const Offset(50, 0));
+    await pen.up();
+    await palm.up();
+    await t.pump();
+    expect(stored('a').strokes.length, 2);
+    expect(stored('a').strokes.last.points.length, 3);
+    expect(t.getTopLeft(title).dy, start);
+
+    // The stylus takes over from a palm that got there first, and fingers no longer draw.
+    final first = await finger(const Offset(900, 600), 5000);
+    await draw(t, const Offset(700, 500), const Offset(800, 500), PointerDeviceKind.stylus);
+    await first.moveBy(const Offset(0, 30));
+    await first.up();
+    await draw(t, const Offset(700, 600), const Offset(800, 600), PointerDeviceKind.touch);
+    await t.pumpAndSettle();
+    expect(stored('a').strokes.length, 3);
+  }, variant: onAndroid);
+
+  testWidgets('a finger moves a box and a block from around their handles; a tap there writes', (t) async {
+    await open(t, [(Kind.text, 'uno'), (Kind.text, 'dos')]);
+    final box = t.getRect(find.byKey(const ValueKey(0)));
+    await draw(t, box.topCenter + const Offset(0, 20), box.topCenter + const Offset(100, 80), PointerDeviceKind.touch);
+    expect(stored('a').boxes.single, const Box(0, 100, 60, 668));
+    await t.pumpAndSettle();
+
+    final uno = t.getRect(find.byType(EditableText).at(t.widgetList(find.byType(EditableText)).length - 2));
+    final dos = t.getRect(find.byType(EditableText).last);
+    await t.tapAt(uno.centerLeft + const Offset(6, 0));
+    await t.pump(kDoubleTapTimeout);
+    expect(controller(t).text, 'uno');
+    await draw(t, dos.centerLeft + const Offset(6, 0), uno.centerLeft + const Offset(6, 0), PointerDeviceKind.touch);
+    await t.pumpAndSettle();
+    expect(blocks(), [(Kind.text, 'dos'), (Kind.text, 'uno')]);
   }, variant: onAndroid);
 
   testWidgets('Enter on the on-screen keyboard makes a block; the row menu shows without hover', (t) async {

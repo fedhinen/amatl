@@ -6,7 +6,7 @@ Notas a mano alzada y por bloques para macOS y tablets Android. Funciona sin con
 
 ## Qué hace
 
-- **Escribir a mano** con lápiz o ratón: trazo sólido o punteado, 8 colores y borrador.
+- **Escribir a mano** con lápiz, dedo o ratón: trazo sólido o punteado, 8 colores y borrador. Al dibujar con el dedo, dos dedos desplazan la página.
 - **Figuras**: líneas, flechas, polígonos, ejes de coordenadas y más; se seleccionan para moverlas y cambiarles el tamaño.
 - **Página como lienzo**: cajas de texto donde quieras, con títulos, listas, tareas, tablas, citas y desplegables.
 - **Ecuaciones LaTeX**, en bloque o dentro del texto.
@@ -14,10 +14,10 @@ Notas a mano alzada y por bloques para macOS y tablets Android. Funciona sin con
 
 ## Instalar
 
-Descarga la versión 1.0 desde [Releases](https://github.com/fedhinen/amatl/releases).
+Descarga la versión 1.1 desde [Releases](https://github.com/fedhinen/amatl/releases).
 
-- **macOS 12 o posterior**: descomprime `amatl-1.0-macos.zip` y mueve `amatl.app` a Aplicaciones. No está notarizada por Apple: si macOS la bloquea al abrirla, permítela en Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.
-- **Android 7 o posterior**: abre `amatl-1.0-android.apk` en la tablet y permite instalar desde esa fuente.
+- **macOS 12 o posterior**: descomprime `amatl-1.1-macos.zip` y mueve `amatl.app` a Aplicaciones. No está notarizada por Apple: si macOS la bloquea al abrirla, permítela en Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.
+- **Android 7 o posterior**: abre `amatl-1.1-android.apk` en la tablet y permite instalar desde esa fuente.
 
 ## Dónde están las notas
 

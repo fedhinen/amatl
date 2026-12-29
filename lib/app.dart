@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/services.dart';
@@ -14,6 +15,11 @@ import 'widgets.dart';
 
 /// Pages with this many strokes are saved after a pause: writing them takes long enough to notice.
 const heavyPage = 500;
+
+/// The menu: widths of the blocs and pages columns, and the space above them, where its button is.
+const _blocsWidth = 232.0;
+const _pagesWidth = 220.0;
+const _menuTop = 38.0;
 
 class AmatlApp extends StatefulWidget {
   final Directory dir;
@@ -43,6 +49,9 @@ class _AmatlAppState extends State<AmatlApp> {
   String? _menuFor;
   String? _renaming;
   String? _error;
+
+  /// Whether the menu is open; null until the button is used, when it depends on the width.
+  bool? _menu;
 
   @override
   void initState() {
@@ -111,6 +120,20 @@ class _AmatlAppState extends State<AmatlApp> {
     }
   }
 
+  // ---- Menu
+
+  /// Too little room for menu and page side by side: the menu floats over the page.
+  bool get _narrow => MediaQuery.sizeOf(context).width < 700;
+
+  bool get _menuOpen => _menu ?? !_narrow;
+
+  void _setMenu(bool open) {
+    // Opening over the page, the on-screen keyboard would cover it. Closing, losing the focus saves the
+    // name being edited; removing its field would not.
+    if (open ? _narrow : _renaming != null || _searchFocus.hasFocus) FocusManager.instance.primaryFocus?.unfocus();
+    _menu = open;
+  }
+
   // ---- Pages
 
   void _open(String? id) {
@@ -123,6 +146,7 @@ class _AmatlAppState extends State<AmatlApp> {
     if (note == null) return;
     setState(() {
       _endSearch();
+      if (_narrow) _setMenu(false);
       if (id == _selected) return;
       _section = note.section;
       if (_blocOf(_section) case final b? when b.closed) _setBlocs(_edit(b.id, closed: false));
@@ -370,6 +394,12 @@ class _AmatlAppState extends State<AmatlApp> {
   List<Hit> get _hits => search(_notes, _search.text, _titles);
 
   void _focusSearch() {
+    if (!_menuOpen) {
+      setState(() => _setMenu(true));
+      // The field doesn't exist until then.
+      WidgetsBinding.instance.addPostFrameCallback((_) => _focusSearch());
+      return;
+    }
     _searchFocus.requestFocus();
     _search.selection = TextSelection(baseOffset: 0, extentOffset: _search.text.length);
   }
@@ -401,19 +431,64 @@ class _AmatlAppState extends State<AmatlApp> {
           },
           child: child!,
         ),
-        home: Scaffold(
-          body: SafeArea(child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            _blocsColumn(),
-            _pagesColumn(),
-            Expanded(
-              child: Column(children: [
-                if (_error case final error?) _errorBox(error),
-                Expanded(child: _content()),
-              ]),
-            ),
-          ])),
+        home: PopScope(
+          canPop: !(_narrow && _menuOpen),
+          onPopInvokedWithResult: (popped, _) {
+            if (!popped) setState(() => _setMenu(false));
+          },
+          child: Scaffold(body: SafeArea(child: LayoutBuilder(builder: (_, view) => _layout(view.maxWidth)))),
         ),
       );
+
+  Widget _layout(double width) {
+    final beside = _menuOpen && !_narrow;
+    final scale = min(1.0, width / (_blocsWidth + _pagesWidth));
+    final menu = [_blocsColumn(_blocsWidth * scale), _pagesColumn(_pagesWidth * scale)];
+    return Stack(fit: StackFit.expand, children: [
+      Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        if (beside) ...menu,
+        Expanded(
+          child: Column(children: [
+            if (!beside) const SizedBox(height: _menuTop),
+            if (_error case final error?) _errorBox(error),
+            Expanded(child: _content()),
+          ]),
+        ),
+      ]),
+      if (_menuOpen && _narrow) ...[
+        GestureDetector(
+          excludeFromSemantics: true,
+          onTap: () => setState(() => _setMenu(false)),
+          child: const ColoredBox(color: Color(0x33000000)),
+        ),
+        Positioned(
+          left: 0,
+          top: 0,
+          bottom: 0,
+          child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: menu),
+        ),
+      ],
+      Positioned(
+        // On macOS, past the window's buttons.
+        left: isTouch ? 4 : 88,
+        top: isTouch ? 0 : 5,
+        child: Tap(
+          label: _menuOpen ? 'Ocultar menú' : 'Mostrar menú',
+          width: isTouch ? 44 : 28,
+          height: isTouch ? _menuTop : 28,
+          radius: 7,
+          hoverColor: theme.sidebarHover,
+          alignment: Alignment.center,
+          onTap: () => setState(() => _setMenu(!_menuOpen)),
+          // The icon has its bar on the right.
+          child: Transform.flip(
+            flipX: true,
+            child: const Icon(Icons.view_sidebar_outlined, size: 16, color: theme.secondary),
+          ),
+        ),
+      ),
+    ]);
+  }
 
   /// ⌘Z while a name or the search is being edited must not change the page behind it.
   void _step(void Function(NoteEditorState) step) {
@@ -452,7 +527,7 @@ class _AmatlAppState extends State<AmatlApp> {
         child: Text(error, style: theme.text(13)),
       );
 
-  Widget _blocsColumn() {
+  Widget _blocsColumn(double width) {
     final rows = [
       for (final b in _blocs) ...[
         _row(
@@ -490,7 +565,7 @@ class _AmatlAppState extends State<AmatlApp> {
       ],
     ];
     return _column(
-      width: 232,
+      width: width,
       title: 'Blocs',
       addLabel: 'Nuevo bloc',
       onAdd: _newBloc,
@@ -499,11 +574,11 @@ class _AmatlAppState extends State<AmatlApp> {
     );
   }
 
-  Widget _pagesColumn() {
+  Widget _pagesColumn(double width) {
     final searching = _search.text.trim().isNotEmpty;
     final hits = _hits;
     return _column(
-      width: 220,
+      width: width,
       top: SearchField(
         controller: _search,
         focus: _searchFocus,
@@ -594,7 +669,7 @@ class _AmatlAppState extends State<AmatlApp> {
   }) =>
       Container(
         width: width,
-        padding: const EdgeInsets.fromLTRB(8, 38, 8, 0),
+        padding: const EdgeInsets.fromLTRB(8, _menuTop, 8, 0),
         decoration: const BoxDecoration(
           color: theme.sidebar,
           border: Border(right: BorderSide(color: theme.hairline)),

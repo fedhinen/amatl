@@ -129,6 +129,42 @@ void main() {
     expect(dump(n), [(Kind.text, 'ab# x', 0), (Kind.text, '---x', 0)]);
   });
 
+  test('inline math is told from prices', () {
+    List<String?> math(String s) => [for (final m in inlineMath.allMatches(s)) m[1]];
+    expect(math(r'si $x^2$ y $\frac{a}{b}$.'), ['x^2', r'\frac{a}{b}']);
+    expect(math(r'$a\$b$'), [r'a\$b']);
+    for (final s in [r'cuesta $5 y $10', r'$5-$10', r'\$a$', r'$ a$', r'$$x$$', '\$a\uE000\$']) {
+      expect(math(s), isEmpty, reason: s);
+    }
+  });
+
+  test('equations: round trip, paste, Enter and backspace', () {
+    expect(Kind.fromJson(Kind.equation.toJson()), Kind.equation);
+    expect(markdownPrefix(r'$$'), (Kind.equation, 2));
+
+    var n = note([(Kind.text, '', 0)]);
+    expect(n.pasteLines(0, 0, [r'$$x$$', r'$$', 'a', r'+ b$$', 'fin', r'$$c $$']), (4, 0));
+    expect(dump(n), [
+      (Kind.equation, 'x', 0),
+      (Kind.equation, 'a + b', 0),
+      (Kind.text, 'fin', 0),
+      (Kind.equation, 'c', 0),
+      (Kind.text, '', 0),
+    ]);
+    n = note([(Kind.text, '', 0)])..pasteLines(0, 0, [r'$$ abierta', 'b']);
+    expect(dump(n), [(Kind.text, r'$$ abierta', 0), (Kind.text, 'b', 0)]);
+
+    n = note([(Kind.equation, 'a+b', 0)]);
+    expect(n.enter(0, 1), 1);
+    expect(dump(n), [(Kind.equation, 'a+b', 0), (Kind.text, '', 0)]);
+    n.blocks[1].text = 'z';
+    expect(n.backspaceAtStart(1), (0, 3));
+    expect(dump(n), [(Kind.equation, 'a+b', 0), (Kind.text, 'z', 0)]);
+    n.blocks[1].text = '';
+    expect(n.backspaceAtStart(1), (0, 3));
+    expect(dump(n), [(Kind.equation, 'a+b', 0)]);
+  });
+
   test('moving a block carries its subtree and reindents it', () {
     final n = note([(Kind.text, 'a', 0), (const Kind.toggle(true), 't', 1), (Kind.text, 'c', 2), (Kind.text, 'd', 0)]);
     final [a, t, c, d] = [for (final b in n.blocks) b.id];

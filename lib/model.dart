@@ -13,6 +13,9 @@ enum KindType {
   callout,
   quote,
   divider,
+
+  /// Its text is LaTeX.
+  equation,
   table,
 
   /// Legacy block-level link to note `target`; `Note.migrate` turns it into inline `[[#target]]`.
@@ -37,6 +40,7 @@ class Kind {
   static const callout = Kind._(KindType.callout);
   static const quote = Kind._(KindType.quote);
   static const divider = Kind._(KindType.divider);
+  static const equation = Kind._(KindType.equation);
   const Kind.heading(int level) : this._(KindType.heading, level: level);
   const Kind.todo(bool checked) : this._(KindType.todo, checked: checked);
   const Kind.toggle(bool open) : this._(KindType.toggle, open: open);
@@ -175,6 +179,10 @@ final linkToken = RegExp(r'\[\[#([0-9A-Za-z]+)\]\]');
 /// A caption right after a link, parentheses included.
 final linkCaption = RegExp(r' ?(\([^)]*\))');
 
+/// LaTeX inside text: `$x^2$`. The rules on spaces and digits keep prices ("$5 y $10") as text. Never
+/// spans a link, which a field shows as a private-use character.
+final inlineMath = RegExp(r'(?<![\\$])\$(?![\s$])((?:\\.|[^\\$\uE000-\uF8FF])+)(?<!\s)\$(?![0-9$])');
+
 /// Text of the caption following the link that ends at [end], without its parentheses.
 String? captionAt(String text, int end) {
   final c = linkCaption.matchAsPrefix(text, end)?[1];
@@ -246,6 +254,7 @@ const _prefixes = {
   '[ ] ': Kind.todo(false),
   '> ': Kind.quote,
   '---': Kind.divider,
+  r'$$': Kind.equation,
 };
 
 /// Markdown shortcut typed at the start of a paragraph: (kind, prefix length).
@@ -259,10 +268,33 @@ const _prefixes = {
   return null;
 }
 
-/// A pasted line's markdown kind and remaining text. "---" counts only as the whole line.
+/// A whole line of LaTeX: `$$x^2$$`.
+final _mathLine = RegExp(r'^\s*\$\$((?:(?!\$\$).)+)\$\$\s*$');
+
+/// `lines` with each formula that spans several, from `$$` to `$$`, joined in one.
+List<String> _joinMath(List<String> lines) {
+  final out = <String>[];
+  for (var i = 0; i < lines.length; i++) {
+    final open = lines[i].trim();
+    if (open.startsWith(r'$$') && !open.contains(r'$$', 2)) {
+      final end = lines.indexWhere((l) => l.trim().endsWith(r'$$'), i + 1);
+      final formula = end < 0 ? '' : lines.sublist(i, end + 1).map((l) => l.trim()).join(' ');
+      if (_mathLine.hasMatch(formula)) {
+        out.add(formula);
+        i = end;
+        continue;
+      }
+    }
+    out.add(lines[i]);
+  }
+  return out;
+}
+
+/// A pasted line's markdown kind and remaining text. "---" and "$$…$$" count only as the whole line.
 (Kind, String)? _markdownLine(String line) {
+  if (_mathLine.firstMatch(line) case final m?) return (Kind.equation, m[1]!.trim());
   final md = markdownPrefix(line);
-  if (md == null || (md.$1 == Kind.divider && line.length != md.$2)) return null;
+  if (md == null || md.$1 == Kind.equation || (md.$1 == Kind.divider && line.length != md.$2)) return null;
   return (md.$1, line.substring(md.$2));
 }
 
@@ -567,6 +599,8 @@ class Note {
       blocks.insert(idx, block(b.kind.continued, '', b.indent, box: b.box));
       return idx + 1;
     }
+    // Half a formula is no formula.
+    if (b.kind == Kind.equation) offset = b.text.length;
     var (kind, indent, at) = (b.kind.continued, b.indent, idx + 1);
     if (b.kind.type == KindType.toggle) {
       b.kind = const Kind.toggle(true);
@@ -602,6 +636,9 @@ class Note {
         return (idx - 1, 0);
       case KindType.table:
         return null;
+      case KindType.equation when b.text.isNotEmpty:
+        // Prose must not end up inside the formula.
+        return (vis[pos - 1], prev.text.length);
       default:
         blocks.removeAt(idx);
         final cursor = prev.text.length;
@@ -616,6 +653,7 @@ class Note {
   /// Returns (last block, cursor).
   (int, int) pasteLines(int idx, int offset, List<String> lines) {
     if (lines.isEmpty) return (idx, offset);
+    lines = _joinMath(lines);
     final b = blocks[idx];
     final (cont, indent, tail) = (b.kind.continued, b.indent, b.text.substring(offset));
     final first = _markdownLine(lines.first);
@@ -630,8 +668,8 @@ class Note {
       final (kind, text) = _markdownLine(line) ?? (cont, line);
       blocks.insert(++last, block(kind, text, indent, box: b.box));
     }
-    // A divider can't hold the cursor or the tail: continue in a paragraph after it.
-    if (blocks[last].kind == Kind.divider) blocks.insert(++last, block(Kind.text, '', indent, box: b.box));
+    // A divider can't hold the cursor or the tail, nor a formula the tail: continue in a paragraph after it.
+    if (const {KindType.divider, KindType.equation}.contains(blocks[last].kind.type)) blocks.insert(++last, block(Kind.text, '', indent, box: b.box));
     final cursor = blocks[last].text.length;
     blocks[last].text += tail;
     return (last, cursor);

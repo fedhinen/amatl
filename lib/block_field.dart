@@ -1,7 +1,8 @@
 import 'dart:convert';
 
-
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'model.dart';
@@ -59,13 +60,19 @@ class LinkController extends TextEditingController {
 
   @override
   TextSpan buildTextSpan({required BuildContext context, TextStyle? style, required bool withComposing}) {
+    if (!text.split('').any(_idOf.containsKey)) {
+      return super.buildTextSpan(context: context, style: style, withComposing: withComposing);
+    }
+    return _linked(text, style, withComposing && value.isComposingRangeValid ? value.composing : TextRange.empty);
+  }
+
+  /// `text`, all or part of the field's, with its links drawn.
+  TextSpan _linked(String text, TextStyle? style, [TextRange composing = TextRange.empty]) {
     final links = [for (var i = 0; i < text.length; i++) if (_idOf.containsKey(text[i])) i];
-    if (links.isEmpty) return super.buildTextSpan(context: context, style: style, withComposing: withComposing);
     final captions = [
       for (final i in links)
         if (linkCaption.matchAsPrefix(text, i + 1) case final m?) TextRange(start: m.end - m[1]!.length, end: m.end),
     ];
-    final composing = withComposing && value.isComposingRangeValid ? value.composing : TextRange.empty;
     // Cut the text wherever a link, a caption or the IME composition starts or ends.
     final cuts = {
       0,
@@ -140,6 +147,26 @@ class _LinkLabelState extends State<_LinkLabel> {
       );
 }
 
+/// Whether a field shows formulas while it isn't being edited: none, those between `$`, or all its text as one.
+enum FieldMath { none, inline, block }
+
+/// A formula, shrunk to fit the width; its code in red when it isn't valid.
+Widget _formula(String tex, TextStyle style, {required bool block}) {
+  final code = block ? tex : '\$$tex\$';
+  final error = Text(code, style: style.copyWith(color: theme.danger));
+  final math = Math.tex(
+    tex,
+    mathStyle: block ? MathStyle.display : MathStyle.text,
+    // Never bold: the package would draw variables upright, which in math means something else.
+    textStyle: style.copyWith(fontSize: block ? 18 : null, fontWeight: FontWeight.w400),
+    // Text already scales the widgets inside it.
+    textScaleFactor: block ? null : 1,
+    onErrorFallback: (_) => error,
+  );
+  if (math.parseError != null) return error;
+  return Semantics(label: code, excludeSemantics: true, child: FittedBox(fit: BoxFit.scaleDown, child: math));
+}
+
 /// What outlives rebuilds and moves of one [BlockField].
 class FieldState {
   final controller = LinkController();
@@ -166,6 +193,7 @@ class BlockField extends StatelessWidget {
 
   /// Show the placeholder even when unfocused (titles, headings).
   final bool alwaysPlaceholder;
+  final FieldMath math;
   final VoidCallback onChanged;
   final void Function(FieldKey key) onKey;
 
@@ -177,6 +205,7 @@ class BlockField extends StatelessWidget {
     required this.style,
     this.placeholder,
     this.alwaysPlaceholder = false,
+    this.math = FieldMath.none,
     required this.onChanged,
     required this.onKey,
     required this.onPaste,
@@ -244,6 +273,62 @@ class BlockField extends StatelessWidget {
     return KeyEventResult.handled;
   }
 
+  void _edit(int offset) {
+    _c.selection = TextSelection.collapsed(offset: offset);
+    field.focus.requestFocus();
+  }
+
+  /// The text with its formulas drawn, or null if it has none. A click edits the code at that point.
+  Widget? _preview() {
+    final text = _c.text;
+    if (math == FieldMath.block && text.trim().isNotEmpty) {
+      return MouseRegion(
+        cursor: SystemMouseCursors.text,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _edit(text.length),
+          child: Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: _formula(text, style, block: true)),
+        ),
+      );
+    }
+    final formulas = math == FieldMath.inline ? inlineMath.allMatches(text).toList() : const <RegExpMatch>[];
+    if (formulas.isEmpty) return null;
+    final spans = <InlineSpan>[];
+    var from = 0;
+    for (final m in formulas) {
+      spans
+        ..add(_c._linked(text.substring(from, m.start), style))
+        ..add(WidgetSpan(
+          alignment: PlaceholderAlignment.baseline,
+          baseline: TextBaseline.alphabetic,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _edit(m.end - 1),
+            child: _formula(m[1]!, style, block: false),
+          ),
+        ));
+      from = m.end;
+    }
+    spans.add(_c._linked(text.substring(from), style));
+    final paragraph = GlobalKey();
+    return MouseRegion(
+      cursor: SystemMouseCursors.text,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapUp: (d) {
+          final render = paragraph.currentContext!.findRenderObject()! as RenderParagraph;
+          var offset = render.getPositionForOffset(render.globalToLocal(d.globalPosition)).offset;
+          // Each formula is one character there.
+          for (final m in formulas) {
+            if (offset > m.start) offset += m.end - m.start - 1;
+          }
+          _edit(offset);
+        },
+        child: Text.rich(TextSpan(children: spans), key: paragraph, style: style),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     field.focus.onKeyEvent = _onKeyEvent;
@@ -260,38 +345,48 @@ class BlockField extends StatelessWidget {
       },
       child: ListenableBuilder(
         listenable: field.focus,
-        builder: (context, _) => TextField(
-          controller: _c,
-          focusNode: field.focus,
-          style: style,
-          // The style's height already fixes the line; a strut would push the text below its center.
-          strutStyle: StrutStyle.disabled,
-          maxLines: null,
-          // An on-screen Enter comes as an action, not as a key; a multiline keyboard would type a line break.
-          keyboardType: isTouch ? TextInputType.text : TextInputType.multiline,
-          textInputAction: isTouch ? TextInputAction.next : null,
-          onEditingComplete: isTouch ? () => onKey(FieldKey.enter) : null,
-          // The stylus draws.
-          stylusHandwritingEnabled: false,
-          // Enter splits blocks before it gets here; a line break from dictation becomes a space.
-          inputFormatters: [FilteringTextInputFormatter.deny('\n', replacementString: ' ')],
-          autocorrect: false,
-          // "---" and quotes stay as typed.
-          smartDashesType: SmartDashesType.disabled,
-          smartQuotesType: SmartQuotesType.disabled,
-          cursorWidth: 1.5,
-          cursorColor: theme.accent,
-          // The default menu would copy the private link characters.
-          contextMenuBuilder: null,
-          // Clicking elsewhere keeps the cursor where it was.
-          onTapOutside: (_) {},
-          onChanged: (_) => _edited(),
-          decoration: InputDecoration.collapsed(
-            // Null, not '': an empty hint has a taller line and pushes the text down.
-            hintText: alwaysPlaceholder || field.focus.hasFocus ? placeholder : null,
-            hintStyle: style.copyWith(color: theme.tertiary.withValues(alpha: 0.6), decoration: TextDecoration.none),
-          ),
-        ),
+        builder: (context, _) {
+          final preview = field.focus.hasFocus ? null : _preview();
+          return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+            // Hidden, not removed: it has to stay there to take the focus.
+            Offstage(
+              offstage: preview != null,
+              child: TextField(
+                controller: _c,
+                focusNode: field.focus,
+                style: style,
+                // The style's height already fixes the line; a strut would push the text below its center.
+                strutStyle: StrutStyle.disabled,
+                maxLines: null,
+                // An on-screen Enter comes as an action, not as a key; a multiline keyboard would type a line break.
+                keyboardType: isTouch ? TextInputType.text : TextInputType.multiline,
+                textInputAction: isTouch ? TextInputAction.next : null,
+                onEditingComplete: isTouch ? () => onKey(FieldKey.enter) : null,
+                // The stylus draws.
+                stylusHandwritingEnabled: false,
+                // Enter splits blocks before it gets here; a line break from dictation becomes a space.
+                inputFormatters: [FilteringTextInputFormatter.deny('\n', replacementString: ' ')],
+                autocorrect: false,
+                // "---" and quotes stay as typed.
+                smartDashesType: SmartDashesType.disabled,
+                smartQuotesType: SmartQuotesType.disabled,
+                cursorWidth: 1.5,
+                cursorColor: theme.accent,
+                // The default menu would copy the private link characters.
+                contextMenuBuilder: null,
+                // Clicking elsewhere keeps the cursor where it was.
+                onTapOutside: (_) {},
+                onChanged: (_) => _edited(),
+                decoration: InputDecoration.collapsed(
+                  // Null, not '': an empty hint has a taller line and pushes the text down.
+                  hintText: alwaysPlaceholder || field.focus.hasFocus ? placeholder : null,
+                  hintStyle: style.copyWith(color: theme.tertiary.withValues(alpha: 0.6), decoration: TextDecoration.none),
+                ),
+              ),
+            ),
+            ?preview,
+          ]);
+        },
       ),
     );
   }

@@ -8,6 +8,7 @@ import 'package:amatl/storage.dart';
 import 'package:amatl/widgets.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -138,7 +139,7 @@ void main() {
   tearDown(() => dir.deleteSync(recursive: true));
 
   test('slash filter matches label and keywords', () {
-    expect(blockItems('').length, 13);
+    expect(blockItems('').length, 14);
     expect(blockItems('titulo').length, 4);
     expect(blockItems('Tabla').single.label, 'Tabla');
     expect((blockItems('h2').single.pick as PickKind).kind, const Kind.heading(2));
@@ -295,6 +296,83 @@ void main() {
     clipboard = 'uno\ndos';
     await press(t, LogicalKeyboardKey.keyV, meta: true);
     expect(stored('a').title, 'Auno dos');
+  }, variant: onMac);
+
+  testWidgets('formulas show their code only while edited', (t) async {
+    await open(t, [(const Kind.heading(1), r'Si $x^2$ vale'), (Kind.text, '')]);
+    final math = find.byType(Math);
+    expect(math, findsOneWidget);
+    expect(find.text(r'Si $x^2$ vale'), findsNothing);
+    // On the formula, the cursor goes to the end of its code; on the text, where clicked.
+    await t.tap(math);
+    await t.pump(kDoubleTapTimeout);
+    expect(math, findsNothing);
+    await type(t, '+1');
+    expect(blocks().first.$2, r'Si $x^2+1$ vale');
+    await press(t, LogicalKeyboardKey.arrowDown);
+    expect(math, findsOneWidget);
+    await t.tapAt(t.getRect(math).centerRight + const Offset(300, 0));
+    await t.pump(kDoubleTapTimeout);
+    await type(t, '!');
+    expect(blocks().first.$2, r'Si $x^2+1$ vale!');
+    await press(t, LogicalKeyboardKey.arrowDown);
+    await t.tapAt(t.getRect(math).centerLeft - const Offset(1, 0));
+    await t.pump(kDoubleTapTimeout);
+    await type(t, 'a ');
+    expect(blocks().first.$2, r'Si a $x^2+1$ vale!');
+
+    // The title stays as typed.
+    await t.tap(find.byType(EditableText).at(1));
+    await t.pump(kDoubleTapTimeout);
+    await press(t, LogicalKeyboardKey.arrowDown);
+    expect(t.takeException(), null);
+  }, variant: onMac);
+
+  testWidgets('equation blocks: made by typing or from the menu, brackets are not links', (t) async {
+    await open(t, [(Kind.text, '')]);
+    await type(t, r'$$[[1,2]]');
+    expect(blocks(), [(Kind.equation, '[[1,2]]')]);
+    expect(loadAll(dir).length, 2);
+    clipboard = '\$\$\n+ 1\n\$\$';
+    await press(t, LogicalKeyboardKey.keyV, meta: true);
+    expect(blocks().single.$1, Kind.equation);
+    expect(blocks().single.$2, contains('+ 1'));
+    expect(blocks().single.$2, isNot(contains(r'$')));
+    await press(t, LogicalKeyboardKey.enter);
+    expect(find.byType(Math), findsOneWidget);
+    await type(t, '/ecu');
+    await press(t, LogicalKeyboardKey.enter);
+    await type(t, r'\frac{');
+    await press(t, LogicalKeyboardKey.enter);
+    // Invalid: the code, still clickable.
+    expect(find.byType(Math), findsOneWidget);
+    await t.tap(find.text(r'\frac{').hitTestable());
+    await t.pump(kDoubleTapTimeout);
+    await type(t, '1}{2}');
+    await press(t, LogicalKeyboardKey.arrowDown);
+    expect(find.byType(Math), findsNWidgets(2));
+    // Far wider than the box: shrinks.
+    await t.tap(find.byType(Math).last);
+    await t.pump(kDoubleTapTimeout);
+    await type(t, '+x' * 100);
+    await press(t, LogicalKeyboardKey.arrowDown);
+    expect(t.takeException(), null);
+    expect(t.getRect(find.byType(Math).last).width, lessThan(668));
+  }, variant: onMac);
+
+  testWidgets('formulas in table cells, next to links, but not in the title', (t) async {
+    final a = Note(id: 'a', title: r'$t$', updatedAt: 2, blocks: []);
+    a.blocks
+      ..add(a.block(const Kind.table([[r'$c$', 'x']]), '', 0))
+      ..add(a.block(Kind.text, r'[[#a]](ver) y $z$', 0));
+    save(dir, a);
+    await t.pumpWidget(AmatlApp(dir: dir));
+    expect(find.byType(Math), findsNWidgets(2));
+    expect(t.takeException(), null);
+    await t.tap(find.byType(Math).first);
+    await t.pump(kDoubleTapTimeout);
+    await type(t, '2');
+    expect(stored('a').blocks[0].kind.rows, [[r'$c2$', 'x']]);
   }, variant: onMac);
 
   testWidgets('arrows leave a wrapped block only from its edge lines', (t) async {
@@ -506,6 +584,43 @@ void main() {
     await draw(t, box.topRight + const Offset(-4, 20), box.topRight + const Offset(-204, 20));
     expect(stored('a').boxes.single.w, 468);
     expect([for (final s in stored('a').strokes) s.points], [inside, outside]);
+  }, variant: onMac);
+
+  testWidgets('a box is deleted with its text and strokes, in one undo', (t) async {
+    await open(t, [(const Kind.toggle(false), 'hola')]);
+    await t.tapAt(const Offset(700, 400));
+    await t.pump(kDoubleTapTimeout);
+    await type(t, 'nota');
+    await tool(t, 'Trazo sólido');
+    final box = t.getRect(find.byKey(const ValueKey(0)));
+    await draw(t, box.topLeft + const Offset(50, 20), box.topLeft + const Offset(150, 20));
+    await draw(t, const Offset(600, 600), const Offset(700, 600));
+    await tool(t, 'Escribir texto');
+    final before = stored('a');
+
+    await t.tap(find.bySemanticsLabel('Eliminar caja').first);
+    await t.pump();
+    expect(blocks(), [(Kind.text, 'nota')]);
+    expect(stored('a').boxes, [before.boxes.last]);
+    expect(stored('a').strokes.single.points, before.strokes.last.points);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(blocks(), [(const Kind.toggle(false), 'hola'), (Kind.text, 'nota')]);
+    expect(stored('a').boxes, before.boxes);
+    expect(stored('a').strokes.length, 2);
+
+    // Also the one being written in, and the last one.
+    await t.tap(find.text('nota'));
+    await t.pump(kDoubleTapTimeout);
+    await t.tap(find.bySemanticsLabel('Eliminar caja').last);
+    await t.pump();
+    await t.tap(find.bySemanticsLabel('Eliminar caja'));
+    await t.pump();
+    expect(blocks(), isEmpty);
+    expect(stored('a').boxes, isEmpty);
+    await t.tapAt(const Offset(700, 400));
+    await t.pump(kDoubleTapTimeout);
+    await type(t, 'otra');
+    expect(blocks(), [(Kind.text, 'otra')]);
   }, variant: onMac);
 
   testWidgets('tool and color stay when changing page; the bar undoes', (t) async {

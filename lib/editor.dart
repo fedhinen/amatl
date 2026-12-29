@@ -51,6 +51,7 @@ const _items = [
   ('Destacado', 'destacado callout', '💡', Kind.callout),
   ('Cita', 'cita quote', '❝', Kind.quote),
   ('Divisor', 'divisor divider linea separador', '—', Kind.divider),
+  ('Ecuación', 'ecuacion latex formula matematicas math', '∑', Kind.equation),
   ('Tabla', 'tabla table', '▦', Kind.newTable),
 ];
 
@@ -400,6 +401,8 @@ class NoteEditorState extends State<NoteEditor> {
     final field = (id, 0, 0);
     final LinkController(raw: text, rawCursor: cursor) = _field(field).controller;
     block.text = text;
+    // Neither "[[" nor "/" is a menu in LaTeX.
+    if (block.kind == Kind.equation) return _changed(typing: field);
     // "[[name]]" closed by hand: link to the note with that title, creating it if needed.
     if (typedLink(text, cursor) case (final open, final name)) {
       final lower = name.toLowerCase();
@@ -435,6 +438,9 @@ class NoteEditorState extends State<NoteEditor> {
     final idx = note.indexOf(id);
     if (idx < 0) return;
     _slash = null;
+    if (note.blocks[idx].kind == Kind.equation) {
+      return _pasteFlat((id, 0, 0), [for (final l in lines) l.replaceAll(r'$$', '')], () => _onTextChanged(id));
+    }
     final (last, cursor) = note.pasteLines(idx, _field((id, 0, 0)).controller.rawCursor, lines);
     _sync((id, 0, 0), note.blocks[idx].text.length);
     _focus((note.blocks[last].id, 0, 0), cursor);
@@ -625,6 +631,26 @@ class NoteEditorState extends State<NoteEditor> {
     _changed();
   }
 
+  /// Strokes centered on `box`: they go where it goes.
+  Set<Stroke> _strokesOn(Box box) {
+    // The box's padding is part of the child, so its size is the bottom right corner.
+    final boxes = (_boxesKey.currentContext!.findRenderObject()! as RenderStack).getChildrenAsList();
+    final corner = boxes[note.boxes.indexWhere((x) => x.id == box.id)].size;
+    final area = Rect.fromLTRB(box.x, box.y, corner.width, corner.height);
+    return {for (final s in note.strokes) if (area.contains(s.bounds.center)) s};
+  }
+
+  /// Delete `box` with its blocks and strokes, as one edit.
+  void _deleteBox(Box box) {
+    final gone = _strokesOn(box);
+    note.strokes = [for (final s in note.strokes) if (!gone.contains(s)) s];
+    note.blocks.removeWhere((b) => b.box == box.id);
+    // A new block may reuse the id its menu was open on.
+    _slash = null;
+    _prune();
+    _changed();
+  }
+
   void _moveBlock(int id, int? before, {int? box}) {
     note.moveBlock(id, before, box: box);
     _changed();
@@ -753,6 +779,7 @@ class NoteEditorState extends State<NoteEditor> {
     TextStyle style, {
     String? placeholder,
     bool always = false,
+    FieldMath math = FieldMath.inline,
     required VoidCallback onChanged,
     required void Function(FieldKey) onKey,
     void Function(List<String>)? onPaste,
@@ -766,6 +793,7 @@ class NoteEditorState extends State<NoteEditor> {
       style: style,
       placeholder: placeholder,
       alwaysPlaceholder: always,
+      math: math,
       onChanged: onChanged,
       onKey: onKey,
       onPaste: onPaste ?? (lines) => _pasteFlat(id, lines, onChanged),
@@ -852,6 +880,7 @@ class NoteEditorState extends State<NoteEditor> {
       KindType.todo => ('Tarea', true),
       KindType.toggle => ('Desplegable', true),
       KindType.quote => ('Cita', false),
+      KindType.equation => ('Ecuación', true),
       _ => ("Escribe '/' para ver los bloques", false),
     };
     var style = theme.text(size, line: lh, weight: weight);
@@ -861,6 +890,7 @@ class NoteEditorState extends State<NoteEditor> {
       style,
       placeholder: placeholder,
       always: always,
+      math: kind == Kind.equation ? FieldMath.block : FieldMath.inline,
       onChanged: () => _onTextChanged(b.id),
       onKey: (k) => _onTextKey(b.id, k),
       onPaste: (lines) => _onTextPaste(b.id, lines),
@@ -1056,18 +1086,7 @@ class NoteEditorState extends State<NoteEditor> {
           // Not the trackpad: two fingers here scroll the canvas.
           supportedDevices: const {PointerDeviceKind.mouse, PointerDeviceKind.touch, PointerDeviceKind.stylus},
           dragStartBehavior: DragStartBehavior.down,
-          onPanStart: (d) {
-            // The box's padding is part of the child, so its size is the bottom right corner.
-            final boxes = (_boxesKey.currentContext!.findRenderObject()! as RenderStack).getChildrenAsList();
-            final corner = boxes[note.boxes.indexWhere((x) => x.id == box.id)].size;
-            final area = Rect.fromLTRB(box.x, box.y, corner.width, corner.height);
-            _drag = (
-              box,
-              d.globalPosition,
-              note.strokes,
-              {for (final s in note.strokes) if (area.contains(s.bounds.center)) s},
-            );
-          },
+          onPanStart: (d) => _drag = (box, d.globalPosition, note.strokes, _strokesOn(box)),
           onPanUpdate: (d) {
             final (start, from, strokes, carried) = _drag!;
             final i = note.boxes.indexWhere((x) => x.id == box.id);
@@ -1139,6 +1158,24 @@ class NoteEditorState extends State<NoteEditor> {
                     ),
                     Positioned(
                       right: 0,
+                      top: 0,
+                      child: Tap(
+                        label: 'Eliminar caja',
+                        width: isTouch ? 44 : 24,
+                        height: _strip,
+                        alignment: Alignment.center,
+                        hoverColor: theme.dangerSoft,
+                        onTap: () => _deleteBox(box),
+                        child: ExcludeSemantics(
+                          child: Opacity(
+                            opacity: hovered || isTouch ? 1 : 0,
+                            child: Text('×', style: theme.text(12, line: _strip, color: theme.danger)),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      right: 0,
                       top: _strip,
                       bottom: 0,
                       width: _edge,
@@ -1184,6 +1221,7 @@ class NoteEditorState extends State<NoteEditor> {
                   theme.text(20, line: 28, weight: FontWeight.w600),
                   placeholder: 'Sin título',
                   always: true,
+                  math: FieldMath.none,
                   onChanged: () {
                     note.title = _field(titleField).controller.raw;
                     _changed(typing: titleField);

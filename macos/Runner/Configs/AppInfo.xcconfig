@@ -11,4 +11,4 @@ PRODUCT_NAME = amatl
 PRODUCT_BUNDLE_IDENTIFIER = dev.itzli.amatl
 
 // The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 dev.itzli. All rights reserved.
+PRODUCT_COPYRIGHT = Copyright © 2026 Victor Adrian Ruiz Espindola. GPL-3.0.

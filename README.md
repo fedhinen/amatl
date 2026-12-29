@@ -44,3 +44,7 @@ flutter build apk     # build/app/outputs/flutter-apk/app-release.apk; necesita 
 El APK se firma con la clave indicada en `android/key.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`), que no está en el repositorio. Sin ese archivo se usa la clave de depuración, y el resultado no puede actualizar una versión publicada.
 
 El logo y sus reglas de uso están en [design/logo](design/logo/GUIA.md).
+
+## Licencia
+
+Copyright © 2026 Victor Adrian Ruiz Espindola. [GPL-3.0](LICENSE), solo la versión 3. Puedes usar, modificar y redistribuir amatl, pero si distribuyes una versión, modificada o no, debes ofrecer su código fuente bajo la misma licencia.

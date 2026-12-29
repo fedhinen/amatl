@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
@@ -7,9 +8,11 @@ import 'package:flutter/services.dart' show HardwareKeyboard;
 import 'package:material_ui/material_ui.dart';
 
 import 'block_field.dart';
+import 'images.dart';
 import 'ink.dart';
 import 'model.dart';
 import 'shapes.dart';
+import 'storage.dart' show imagesDir;
 import 'theme.dart' as theme;
 import 'widgets.dart';
 
@@ -100,6 +103,9 @@ class PickCreate extends Pick {
   PickCreate(this.title);
 }
 
+/// Choose images or PDFs to insert.
+class PickFiles extends Pick {}
+
 typedef MenuItem = ({String label, String icon, Pick pick});
 
 /// Entries of the "/" menu.
@@ -108,6 +114,8 @@ List<MenuItem> blockItems(String query) {
   return [
     for (final (label, words, icon, kind) in _items)
       if (label.toLowerCase().contains(q) || words.contains(q)) (label: label, icon: icon, pick: PickKind(kind)),
+    if ('imagen o pdf'.contains(q) || 'image foto archivo picture'.contains(q))
+      (label: 'Imagen o PDF', icon: '▣', pick: PickFiles()),
   ];
 }
 
@@ -157,7 +165,7 @@ String textOf(Note note, FieldId field) {
       if (b.kind.type == KindType.table)
         for (var r = 0; r < b.kind.rows.length; r++)
           for (var c = 0; c < b.kind.rows[r].length; c++) (b.id, r, c)
-      else if (b.kind != Kind.divider)
+      else if (b.kind.takesCursor)
         (b.id, 0, 0),
   ];
   for (final f in fields) {
@@ -211,6 +219,9 @@ class _PenPhysics extends ScrollPhysics {
 class NoteEditor extends StatefulWidget {
   final Note note;
 
+  /// Where the notes are, and their images.
+  final Directory dir;
+
   /// Titles of every note by id, for "[[" and link labels.
   final Map<String, String> titles;
 
@@ -218,6 +229,7 @@ class NoteEditor extends StatefulWidget {
   final List<Incoming> incoming;
   final void Function(Note note) onChanged;
   final void Function(String id) onOpen;
+  final void Function(String error) onError;
 
   /// A note made from a link to a name that didn't exist yet; the app stores it.
   final void Function(Note note) onCreate;
@@ -228,10 +240,12 @@ class NoteEditor extends StatefulWidget {
   const NoteEditor({
     super.key,
     required this.note,
+    required this.dir,
     required this.titles,
     required this.incoming,
     required this.onChanged,
     required this.onOpen,
+    required this.onError,
     required this.onCreate,
     required this.pen,
   });
@@ -256,6 +270,9 @@ class NoteEditorState extends State<NoteEditor> {
   /// The box being moved or resized as it was, where the drag started, the strokes as they were, and
   /// those that go with the box.
   (Box, Offset, List<Stroke>, Set<Stroke>)? _drag;
+
+  /// Files being imported.
+  int _importing = 0;
 
   Pen get _pen => widget.pen;
 
@@ -369,12 +386,12 @@ class NoteEditorState extends State<NoteEditor> {
     }
   }
 
-  /// Focus the next/previous visible block of the box that can take it (dividers can't), or the title.
+  /// Focus the next/previous visible block of the box that can take it (dividers and images can't), or the title.
   void _moveFocus(int idx, {required bool forward}) {
     final visible = note.visible();
     final pos = visible.indexOf(idx);
     final candidates = forward ? visible.skip(pos + 1) : visible.take(pos).toList().reversed;
-    final next = candidates.where((i) => note.blocks[i].box == note.blocks[idx].box && note.blocks[i].kind != Kind.divider).firstOrNull;
+    final next = candidates.where((i) => note.blocks[i].box == note.blocks[idx].box && note.blocks[i].kind.takesCursor).firstOrNull;
     if (next != null) {
       _focusBlock(next, fromBelow: !forward);
     } else if (!forward) {
@@ -433,11 +450,12 @@ class NoteEditorState extends State<NoteEditor> {
 
   void _onTitleKey(FieldKey key) {
     if (key != FieldKey.enter && key != FieldKey.down) return;
-    if (note.blocks.isEmpty) {
+    final first = note.blocks.indexWhere((b) => b.kind.takesCursor);
+    if (first < 0) {
       if (note.boxes.isEmpty) note.boxes.add(Box.first);
       _appendTextBlock(note.boxes.first.id);
     } else {
-      _focusBlock(0);
+      _focusBlock(first);
     }
   }
 
@@ -564,6 +582,12 @@ class NoteEditorState extends State<NoteEditor> {
   /// Apply a menu entry to block `idx`: change its kind, or replace "[[query" with a link token.
   void _pick(int idx, Pick pick) {
     if (pick is PickKind) return _applyKind(idx, pick.kind, note.blocks[idx].text.length);
+    if (pick is PickFiles) {
+      // The paragraph left empty is where they go.
+      _applyKind(idx, Kind.text, note.blocks[idx].text.length);
+      unawaited(_chooseFiles());
+      return;
+    }
     final at = _slash?.at;
     if (at == null) return;
     final end = _queryEnd(idx, at);
@@ -678,12 +702,17 @@ class NoteEditorState extends State<NoteEditor> {
     _changed();
   }
 
-  /// Strokes centered on `box`: they go where it goes.
-  Set<Stroke> _strokesOn(Box box) {
+  /// The place of `box` on the canvas.
+  Rect _area(Box box) {
     // The box's padding is part of the child, so its size is the bottom right corner.
     final boxes = (_boxesKey.currentContext!.findRenderObject()! as RenderStack).getChildrenAsList();
     final corner = boxes[note.boxes.indexWhere((x) => x.id == box.id)].size;
-    final area = Rect.fromLTRB(box.x, box.y - _pad, corner.width, corner.height - _pad);
+    return Rect.fromLTRB(box.x, box.y - _pad, corner.width, corner.height - _pad);
+  }
+
+  /// Strokes centered on `box`: they go where it goes.
+  Set<Stroke> _strokesOn(Box box) {
+    final area = _area(box);
     return {for (final s in note.strokes) if (area.contains(s.bounds.center)) s};
   }
 
@@ -730,6 +759,116 @@ class NoteEditorState extends State<NoteEditor> {
     note.blocks.add(block);
     _focus((block.id, 0, 0), 0);
     setState(() {});
+  }
+
+  // ---- Images
+
+  /// The block with the cursor, if any.
+  int? get _focused => _fields.entries.where((e) => e.key != titleField && e.value.focus.hasFocus).firstOrNull?.key.$1;
+
+  Future<void> _chooseFiles() async {
+    // The dialog may take the focus.
+    final after = _focused;
+    final paths = await chooseFiles();
+    if (mounted && paths.isNotEmpty) await _insertFiles(paths, after: after);
+  }
+
+  Future<void> pasteFiles() async {
+    final paths = await pastedFiles();
+    if (mounted && paths.isNotEmpty) await _insertFiles(paths);
+  }
+
+  /// Files dropped at this point of the window: at the end of the box there, or in a new one.
+  void dropFiles(List<String> paths, Offset global) {
+    final p = _toCanvas(global);
+    final box = note.boxes.where((b) => _area(b).contains(p)).lastOrNull;
+    final last = box == null ? null : note.blocks.where((b) => b.box == box.id).lastOrNull;
+    _insertFiles(paths, after: last?.id, at: p);
+  }
+
+  /// Insert images and PDFs after block `after`, or instead of it if it is an empty paragraph. Without it,
+  /// in a new box at `at`, or below everything. All in one edit.
+  Future<void> _insertFiles(List<String> paths, {int? after, Offset? at}) async {
+    setState(() => _importing++);
+    final kinds = <Kind>[];
+    String? error;
+    for (final path in paths) {
+      try {
+        kinds.addAll(await importFile(widget.dir, path));
+      } on FormatException catch (e) {
+        error = e.message;
+      }
+      if (!mounted) return;
+    }
+    setState(() => _importing--);
+    if (kinds.isNotEmpty) {
+      final idx = after == null ? -1 : note.indexOf(after);
+      idx < 0 ? _imagesInBox(kinds, at) : _imagesAfter(idx, kinds);
+      _changed();
+    }
+    // Last: saving the page clears the error.
+    if (error != null) widget.onError(error);
+  }
+
+  void _imagesAfter(int idx, List<Kind> kinds) {
+    final b = note.blocks[idx];
+    final focused = _focused == b.id;
+    var at = note.subtreeEnd(idx);
+    for (final k in kinds) {
+      note.blocks.insert(at++, note.block(k, '', b.indent, box: b.box));
+    }
+    // Before removing the paragraph, so that its id isn't reused.
+    if (focused) {
+      final next = note.blocks.elementAtOrNull(at);
+      if (next == null || next.box != b.box || next.kind != Kind.text || next.text.isNotEmpty) {
+        note.blocks.insert(at, note.block(Kind.text, '', b.indent, box: b.box));
+      }
+      _focusBlock(at);
+    }
+    if (b.kind == Kind.text && b.text.isEmpty) note.blocks.remove(b);
+    _prune();
+  }
+
+  void _imagesInBox(List<Kind> kinds, Offset? at) {
+    final areas = {for (final b in note.boxes) b.id: _area(b)};
+    note.dropEmptyBoxes();
+    _prune();
+    final bottom = [
+      for (final b in note.boxes) areas[b.id]!.bottom + _pad * 2,
+      for (final s in note.strokes) s.bounds.bottom + _pad * 2,
+    ].fold(0.0, max);
+    final box = at == null
+        ? note.addBox(0, bottom, Box.first.w)
+        : note.addBox(max(0, at.dx - _gutter), max(0, at.dy - _strip), Box.first.w);
+    for (final k in kinds) {
+      note.blocks.add(note.block(k, '', 0, box: box));
+    }
+    if (at != null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final canvas = _boxesKey.currentContext!.findRenderObject()! as RenderBox;
+      final top = canvas.localToGlobal(Offset(0, bottom), ancestor: context.findRenderObject()).dy;
+      _horizontal.jumpTo(0);
+      _vertical.jumpTo((_vertical.offset + top - _pad).clamp(0, _vertical.position.maxScrollExtent));
+    });
+  }
+
+  /// Whether `box` starts with images and has nothing else: its content scales with its width.
+  bool _onlyImages(Box box) {
+    final own = note.blocks.where((b) => b.box == box.id);
+    return own.first.kind.type == KindType.image &&
+        own
+            .skipWhile((b) => b.kind.type == KindType.image && b.indent == 0)
+            .every((b) => b.kind == Kind.text && b.text.isEmpty);
+  }
+
+  /// `s`, drawn over the images of `from`, when the box becomes `to`.
+  Stroke _scaled(Stroke s, Box from, Box to) {
+    // The images start past the border, the handles and the strip, and leave the same free on every width.
+    final origin = Offset(from.x + 1 + _gutter, from.y + 1 + _strip);
+    const free = 2 + _gutter + _edge;
+    final k = (to.w - free) / (from.w - free);
+    return s.withPoints([for (final p in s.points) origin + (p - origin) * k]);
   }
 
   // ---- Ink
@@ -968,6 +1107,7 @@ class NoteEditorState extends State<NoteEditor> {
       onChanged: onChanged,
       onKey: onKey,
       onPaste: onPaste ?? (lines) => _pasteFlat(id, lines, onChanged),
+      onFiles: (paths) => _insertFiles(paths, after: id == titleField ? null : id.$1),
     );
   }
 
@@ -978,6 +1118,7 @@ class NoteEditorState extends State<NoteEditor> {
     final label = switch (b.kind.type) {
       KindType.table => 'Tabla',
       KindType.divider => 'Divisor',
+      KindType.image => 'Imagen',
       _ when b.text.isEmpty => 'Bloque vacío',
       _ => String.fromCharCodes(expand(b.text, (id) => widget.titles[id]).runes.take(60)),
     };
@@ -1038,6 +1179,37 @@ class NoteEditorState extends State<NoteEditor> {
     if (kind.type == KindType.table) {
       // +1 for the grid's top border.
       return (_table(b.id, kind.rows), _tablePy + 1, _cellPy * 2 + _cellLh);
+    }
+    if (kind.type == KindType.image) {
+      // No space around: strokes over it scale with the box.
+      final image = Hover(
+        builder: (hovered) => Stack(children: [
+          PageImage(
+            file: File('${imagesDir(widget.dir).path}/${kind.file}'),
+            ratio: kind.ratio,
+            scroll: _vertical,
+          ),
+          Positioned(
+            right: 6,
+            top: 6,
+            child: Opacity(
+              opacity: hovered || isTouch ? 1 : 0,
+              child: Tap(
+                height: 24,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                color: theme.surface,
+                hoverColor: theme.dangerSoft,
+                onTap: () => _deleteBlock(b.id),
+                child: Center(
+                  widthFactor: 1,
+                  child: Text('Eliminar imagen', style: theme.text(12, color: theme.danger)),
+                ),
+              ),
+            ),
+          ),
+        ]),
+      );
+      return (image, 0, 24);
     }
     if (kind == Kind.divider) {
       const line = Padding(
@@ -1272,8 +1444,13 @@ class NoteEditorState extends State<NoteEditor> {
             setState(() {
               final now = note.boxes[i] = change(start, d.globalPosition - from);
               final by = Offset(now.x - start.x, now.y - start.y);
-              note.strokes =
-                  by == Offset.zero ? strokes : [for (final s in strokes) carried.contains(s) ? s.shift(by) : s];
+              final scales = now.w != start.w && _onlyImages(now);
+              note.strokes = by == Offset.zero && !scales
+                  ? strokes
+                  : [
+                      for (final s in strokes)
+                        if (!carried.contains(s)) s else if (scales) _scaled(s, start, now) else s.shift(by),
+                    ];
             });
           },
           onPanEnd: (_) => end(),
@@ -1452,6 +1629,21 @@ class NoteEditorState extends State<NoteEditor> {
   @override
   Widget build(BuildContext context) => Stack(fit: StackFit.expand, children: [
         _view(),
+        if (_importing > 0)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: 12,
+            child: Center(
+              heightFactor: 1,
+              child: MenuBox(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  child: Text('Importando…', style: theme.text(13)),
+                ),
+              ),
+            ),
+          ),
         Positioned(
           left: 0,
           right: 0,
@@ -1468,6 +1660,7 @@ class NoteEditorState extends State<NoteEditor> {
                 onTool: _setTool,
                 onShape: (s) => setState(() => _pen.shape = s),
                 onColor: (c) => setState(() => _pen.color = c),
+                onFiles: _chooseFiles,
                 onUndo: _undo.isEmpty ? null : undo,
                 onRedo: _redo.isEmpty ? null : redo,
               ),

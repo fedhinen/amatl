@@ -9,19 +9,20 @@ Notas a mano alzada y por bloques para macOS y tablets Android. Funciona sin con
 - **Escribir a mano** con lápiz, dedo o ratón: trazo sólido o punteado, 8 colores y borrador. Al dibujar con el dedo, dos dedos desplazan la página.
 - **Figuras**: líneas, flechas, polígonos, ejes de coordenadas y más; se seleccionan para moverlas y cambiarles el tamaño.
 - **Página como lienzo**: cajas de texto donde quieras, con títulos, listas, tareas, tablas, citas y desplegables.
+- **Imágenes y PDF** para escribir y dibujar encima: con `/`, con el botón de la barra y, en macOS, pegando o arrastrando desde Finder. Cada página del PDF queda como imagen; su texto no se puede buscar.
 - **Ecuaciones LaTeX**, en bloque o dentro del texto.
 - **Blocs, secciones y subpáginas**, con enlaces entre páginas y búsqueda en todo.
 
 ## Instalar
 
-Descarga la versión 1.1 desde [Releases](https://github.com/fedhinen/amatl/releases).
+Descarga la versión 1.2 desde [Releases](https://github.com/fedhinen/amatl/releases).
 
-- **macOS 12 o posterior**: descomprime `amatl-1.1-macos.zip` y mueve `amatl.app` a Aplicaciones. No está notarizada por Apple: si macOS la bloquea al abrirla, permítela en Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.
-- **Android 7 o posterior**: abre `amatl-1.1-android.apk` en la tablet y permite instalar desde esa fuente.
+- **macOS 12 o posterior**: descomprime `amatl-1.2-macos.zip` y mueve `amatl.app` a Aplicaciones. No está notarizada por Apple: si macOS la bloquea al abrirla, permítela en Ajustes del Sistema → Privacidad y seguridad → Abrir de todos modos.
+- **Android 7 o posterior**: abre `amatl-1.2-android.apk` en la tablet y permite instalar desde esa fuente.
 
 ## Dónde están las notas
 
-Son archivos JSON, uno por página. En macOS, en `~/Library/Application Support/amatl/notes`; copia esa carpeta para respaldarlas. En Android están en el almacenamiento privado de la app, y **desinstalarla las borra**.
+Son archivos JSON, uno por página, con las imágenes en la subcarpeta `images`. En macOS, en `~/Library/Application Support/amatl/notes`; copia esa carpeta para respaldarlas. En Android están en el almacenamiento privado de la app, y **desinstalarla las borra**.
 
 ## Atajos en macOS
 

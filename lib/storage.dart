@@ -12,11 +12,14 @@ Future<Directory> notesDir() async => Directory(Platform.isAndroid
 
 const _blocsFile = 'blocs.json';
 
+Iterable<File> _noteFiles(Directory dir) =>
+    dir.listSync().whereType<File>().where((f) => f.path.endsWith('.json') && !f.path.endsWith('/$_blocsFile'));
+
 /// Loads every `*.json` note in `dir`, newest first. Unreadable files are skipped, never deleted.
 List<Note> loadAll(Directory dir) {
   if (!dir.existsSync()) return [];
   final notes = <Note>[];
-  for (final f in dir.listSync().whereType<File>().where((f) => f.path.endsWith('.json') && !f.path.endsWith('/$_blocsFile'))) {
+  for (final f in _noteFiles(dir)) {
     try {
       notes.add(Note.fromJson(jsonDecode(f.readAsStringSync()) as Map<String, dynamic>)..migrate());
     } catch (e) {
@@ -24,6 +27,24 @@ List<Note> loadAll(Directory dir) {
     }
   }
   return notes..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+}
+
+Directory imagesDir(Directory dir) => Directory('${dir.path}/images');
+
+/// Deletes the images that no note uses. Only at startup: later, undoing may bring one back.
+/// `notes` are all those loaded; if any file could not be read, nothing is deleted, as it may use them.
+void sweepImages(Directory dir, List<Note> notes) {
+  final images = imagesDir(dir);
+  if (!images.existsSync()) return;
+  if (_noteFiles(dir).length != notes.length) return;
+  final used = {for (final n in notes) for (final b in n.blocks) b.kind.file};
+  try {
+    for (final f in images.listSync().whereType<File>()) {
+      if (!used.contains(f.path.split('/').last)) f.deleteSync();
+    }
+  } on FileSystemException catch (e) {
+    debugPrint('amatl: no se pudieron limpiar las imágenes: $e');
+  }
 }
 
 /// What there is before the first bloc is saved. The ids are fixed because pages are saved with them.

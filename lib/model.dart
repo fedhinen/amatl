@@ -19,6 +19,9 @@ enum KindType {
   equation,
   table,
 
+  /// A picture or a page of a PDF.
+  image,
+
   /// Legacy block-level link to note `target`; `Note.migrate` turns it into inline `[[#target]]`.
   relation,
 }
@@ -33,7 +36,18 @@ class Kind {
   final List<List<String>> rows;
   final String target;
 
-  const Kind._(this.type, {this.level = 0, this.checked = false, this.open = false, this.rows = const [], this.target = ''});
+  /// Of an image: its name in the folder of images, and its width over its height.
+  final String file;
+  final double ratio;
+
+  const Kind._(this.type,
+      {this.level = 0,
+      this.checked = false,
+      this.open = false,
+      this.rows = const [],
+      this.target = '',
+      this.file = '',
+      this.ratio = 1});
 
   static const text = Kind._(KindType.text);
   static const bullet = Kind._(KindType.bullet);
@@ -47,6 +61,7 @@ class Kind {
   const Kind.toggle(bool open) : this._(KindType.toggle, open: open);
   const Kind.table(List<List<String>> rows) : this._(KindType.table, rows: rows);
   const Kind.relation(String target) : this._(KindType.relation, target: target);
+  const Kind.image(String file, double ratio) : this._(KindType.image, file: file, ratio: ratio);
   static const newTable = Kind.table([
     ['', '', ''],
     ['', '', ''],
@@ -69,6 +84,12 @@ class Kind {
         if (cols == 0) throw const FormatException('tabla vacía');
         // The grid needs every row to have the same number of cells.
         return Kind.table([for (final r in rows) [...r, for (var i = r.length; i < cols; i++) '']]);
+      case KindType.image:
+        final (file, ratio) = (j['file'] as String, (j['ratio'] as num).toDouble());
+        if (file.isEmpty || file.contains('/') || !ratio.isFinite || ratio <= 0) {
+          throw const FormatException('imagen no válida');
+        }
+        return Kind.image(file, ratio);
       default:
         return Kind._(type);
     }
@@ -81,12 +102,15 @@ class Kind {
         if (type == KindType.toggle) 'open': open,
         if (type == KindType.table) 'rows': rows,
         if (type == KindType.relation) 'target': target,
+        if (type == KindType.image) ...{'file': file, 'ratio': ratio},
       };
 
   /// Kinds whose Enter continues the same kind and whose empty Enter exits the list.
   bool get isList => const {KindType.bullet, KindType.numbered, KindType.todo, KindType.toggle}.contains(type);
 
-  bool get hasText => type != KindType.divider && type != KindType.table;
+  bool get hasText => takesCursor && type != KindType.table;
+
+  bool get takesCursor => type != KindType.divider && type != KindType.image;
 
   /// Kind of the block created by Enter after (or above) this one.
   Kind get continued => switch (type) {
@@ -103,11 +127,13 @@ class Kind {
       checked == other.checked &&
       open == other.open &&
       target == other.target &&
+      file == other.file &&
+      ratio == other.ratio &&
       rows.length == other.rows.length &&
       Iterable<int>.generate(rows.length).every((r) => listEquals(rows[r], other.rows[r]));
 
   @override
-  int get hashCode => Object.hash(type, level, checked, open, target, rows.length);
+  int get hashCode => Object.hash(type, level, checked, open, target, file, ratio, rows.length);
 
   @override
   String toString() => 'Kind(${toJson()})';
@@ -701,7 +727,7 @@ class Note {
       case KindType.divider:
         blocks.removeAt(vis[pos - 1]);
         return (idx - 1, 0);
-      case KindType.table:
+      case KindType.table || KindType.image:
         return null;
       case KindType.equation when b.text.isNotEmpty:
         // Prose must not end up inside the formula.

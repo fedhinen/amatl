@@ -388,4 +388,16 @@ void main() {
     expect(line.resize(1, const Offset(3, 9)).points, const [Offset(0, 0), Offset(3, 9)]);
     expect(Stroke(1, const [Offset(5, 5)]).handles, isEmpty);
   });
+
+  test('images: round trip, bad values, backspace after one keeps it', () {
+    const kind = Kind.image('a.png', 1.5);
+    expect(Kind.fromJson(kind.toJson()), kind);
+    expect(kind == const Kind.image('b.png', 1.5), false);
+    for (final bad in [{'file': '../a.png'}, {'ratio': 0}, {'file': ''}]) {
+      expect(() => Kind.fromJson({...kind.toJson(), ...bad}), throwsFormatException);
+    }
+    final n = Note(id: 'a', blocks: [Block(1, kind, '', 0), Block(2, Kind.text, 'x', 0)]);
+    expect(n.backspaceAtStart(1), null);
+    expect(n.blocks.length, 2);
+  });
 }

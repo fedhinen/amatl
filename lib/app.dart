@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'editor.dart';
+import 'images.dart';
 import 'ink.dart';
 import 'model.dart';
 import 'storage.dart' as storage;
@@ -58,6 +59,12 @@ class _AmatlAppState extends State<AmatlApp> {
     super.initState();
     _blocs = storage.loadBlocs(widget.dir);
     _notes = storage.loadAll(widget.dir);
+    storage.sweepImages(widget.dir, _notes);
+    filesChannel.setMethodCallHandler((call) async {
+      if (call.method != 'drop') throw MissingPluginException();
+      final {'paths': List<Object?> paths, 'x': double x, 'y': double y} = call.arguments as Map;
+      _editor.currentState?.dropFiles(paths.cast(), Offset(x, y));
+    });
     final known = {for (final b in _blocs) for (final s in b.sections) s.id};
     final first = _blocs.first.sections.first.id;
     // Pages from before sections, or whose section is gone. Their files change only when next saved.
@@ -82,6 +89,7 @@ class _AmatlAppState extends State<AmatlApp> {
   @override
   void dispose() {
     _flush();
+    filesChannel.setMethodCallHandler(null);
     _lifecycle.dispose();
     _search.dispose();
     _searchFocus.dispose();
@@ -412,7 +420,16 @@ class _AmatlAppState extends State<AmatlApp> {
   // ---- Interface
 
   @override
-  Widget build(BuildContext context) => MaterialApp(
+  Widget build(BuildContext context) => CallbackShortcuts(
+        // Outside the app, so a text field with the focus pastes first.
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyV, meta: true, includeRepeats: false): () =>
+              _editor.currentState?.pasteFiles(),
+        },
+        child: _app(),
+      );
+
+  Widget _app() => MaterialApp(
         title: 'amatl',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
@@ -502,6 +519,7 @@ class _AmatlAppState extends State<AmatlApp> {
     return NoteEditor(
       key: _editor,
       note: note,
+      dir: widget.dir,
       titles: titles,
       // shortcut: rescans every note on each save; index links if there are thousands of notes.
       incoming: [
@@ -509,6 +527,7 @@ class _AmatlAppState extends State<AmatlApp> {
           (id: l.id, title: _name(l.title), caption: expand(l.caption, (id) => titles[id])),
       ],
       onChanged: _save,
+      onError: (error) => setState(() => _error = error),
       onOpen: _select,
       onCreate: _save,
       pen: _pen,

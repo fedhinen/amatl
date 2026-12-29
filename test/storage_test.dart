@@ -30,6 +30,23 @@ void main() {
     expect(loadAll(Directory('${dir.path}/nada')), isEmpty);
   });
 
+  test('unused images are swept, unless a note could not be read', () {
+    final dir = Directory.systemTemp.createTempSync('amatl-test-');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final images = imagesDir(dir)..createSync();
+    for (final name in ['usada.png', 'suelta.png']) {
+      File('${images.path}/$name').writeAsStringSync('x');
+    }
+    save(dir, Note.create()..blocks.add(Block(2, const Kind.image('usada.png', 1), '', 0)));
+    saveBlocs(dir, defaultBlocs);
+    final broken = File('${dir.path}/roto.json')..writeAsStringSync('{');
+    sweepImages(dir, loadAll(dir));
+    expect(images.listSync().length, 2);
+    broken.deleteSync();
+    sweepImages(dir, loadAll(dir));
+    expect(images.listSync().single.path, endsWith('usada.png'));
+  });
+
   test('blocs: default, round trip, damaged file set aside', () {
     final dir = Directory.systemTemp.createTempSync('amatl-test-');
     addTearDown(() => dir.deleteSync(recursive: true));

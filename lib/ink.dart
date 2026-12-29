@@ -83,6 +83,7 @@ class InkBar extends StatelessWidget {
   final void Function(Tool tool) onTool;
   final void Function(Shape shape) onShape;
   final void Function(int color) onColor;
+  final VoidCallback onFiles;
 
   /// Null when there is nothing to undo or redo.
   final VoidCallback? onUndo, onRedo;
@@ -94,6 +95,7 @@ class InkBar extends StatelessWidget {
     required this.onTool,
     required this.onShape,
     required this.onColor,
+    required this.onFiles,
     required this.onUndo,
     required this.onRedo,
   });
@@ -184,6 +186,8 @@ class InkBar extends StatelessWidget {
             _icon('Figuras', Icons.category_outlined, Tool.shape),
             _word('Borrar', 'Borrar trazos', Tool.eraser),
             _icon('Seleccionar', Icons.near_me_outlined, Tool.select),
+            _button('Imagen o PDF', false, 28, onFiles,
+                const Icon(Icons.image_outlined, size: 16, color: theme.secondary)),
             if (const {Tool.solid, Tool.dotted, Tool.shape}.contains(tool)) ...[
               _divider,
               for (final (i, (name, c)) in theme.tags.indexed)

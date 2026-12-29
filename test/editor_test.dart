@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:amatl/app.dart';
 import 'package:amatl/block_field.dart';
 import 'package:amatl/editor.dart';
+import 'package:amatl/images.dart';
 import 'package:amatl/model.dart';
 import 'package:amatl/storage.dart';
 import 'package:amatl/widgets.dart';
@@ -14,6 +16,10 @@ import 'package:material_ui/material_ui.dart';
 
 late Directory dir;
 String? clipboard;
+
+/// Files on the clipboard, and a PNG twice as wide as high.
+var copied = <String>[];
+final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4z8AARAAI/gH/xp559wAAAABJRU5ErkJggg==');
 
 final onMac = TargetPlatformVariant.only(TargetPlatform.macOS);
 final onAndroid = TargetPlatformVariant.only(TargetPlatform.android);
@@ -64,11 +70,34 @@ Future<void> open(WidgetTester t, List<(Kind, String)> blocks) async {
     if (call.method == 'Clipboard.getData') return {'text': clipboard};
     return null;
   });
+  t.binding.defaultBinaryMessenger.setMockMethodCallHandler(filesChannel, (call) async {
+    if (call.method == 'paste') return copied;
+    final {'dir': String to, 'name': String name} = call.arguments as Map;
+    for (final i in [1, 2]) {
+      File('$to/$name-$i.jpg').writeAsBytesSync(png);
+    }
+    return [for (final i in [1, 2]) {'file': '$name-$i.jpg', 'ratio': 2.0}];
+  });
   await t.pumpWidget(AmatlApp(dir: dir));
   await t.tap(find.byType(EditableText).last);
   await t.pump();
   controller(t).selection = TextSelection.collapsed(offset: controller(t).text.length);
   await t.pump(kDoubleTapTimeout);
+}
+
+/// Let an import read and decode its files, which takes real time.
+Future<void> imported(WidgetTester t) async {
+  for (var i = 0; i < 50 && (i < 2 || find.text('Importando…').evaluate().isNotEmpty); i++) {
+    await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+    await t.pump();
+  }
+  await t.pump();
+}
+
+Future<void> drop(WidgetTester t, List<String> paths, Offset at) async {
+  t.binding.defaultBinaryMessenger.handlePlatformMessage(filesChannel.name,
+      filesChannel.codec.encodeMethodCall(MethodCall('drop', {'paths': paths, 'x': at.dx, 'y': at.dy})), (_) {});
+  await imported(t);
 }
 
 /// Tap a button by its label.
@@ -135,11 +164,14 @@ List<String> shown(WidgetTester t) {
 }
 
 void main() {
-  setUp(() => dir = Directory.systemTemp.createTempSync('amatl-test-'));
+  setUp(() {
+    dir = Directory.systemTemp.createTempSync('amatl-test-');
+    copied = [];
+  });
   tearDown(() => dir.deleteSync(recursive: true));
 
   test('slash filter matches label and keywords', () {
-    expect(blockItems('').length, 14);
+    expect(blockItems('').length, 15);
     expect(blockItems('titulo').length, 4);
     expect(blockItems('Tabla').single.label, 'Tabla');
     expect((blockItems('h2').single.pick as PickKind).kind, const Kind.heading(2));
@@ -226,7 +258,8 @@ void main() {
     await press(t, LogicalKeyboardKey.enter);
     await press(t, LogicalKeyboardKey.enter);
     await type(t, '/');
-    await press(t, LogicalKeyboardKey.arrowUp); // wraps to the last entry: table
+    await press(t, LogicalKeyboardKey.arrowUp); // wraps to the last entry
+    await press(t, LogicalKeyboardKey.arrowUp);
     await t.pump();
     expect(t.getRect(find.text('Tabla')).bottom, lessThan(760));
     await press(t, LogicalKeyboardKey.enter);
@@ -766,6 +799,83 @@ void main() {
     await t.pump(kDoubleTapTimeout);
     await type(t, 'otra');
     expect(blocks(), [(Kind.text, 'otra')]);
+  }, variant: onMac);
+
+  testWidgets('images and PDFs are pasted and dropped, one undo each', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    final image = File('${dir.path}/foto.png')..writeAsBytesSync(png);
+    final pdf = File('${dir.path}/doc.pdf')..writeAsStringSync('%PDF-1.4');
+    List<KindType> kinds() => [for (final (k, _) in blocks()) k.type];
+
+    copied = [image.path];
+    await press(t, LogicalKeyboardKey.keyV, meta: true);
+    await imported(t);
+    expect(kinds(), [KindType.text, KindType.image, KindType.text]);
+    final kind = blocks()[1].$1;
+    expect(kind.ratio, 2);
+    expect(File('${dir.path}/images/${kind.file}').readAsBytesSync(), png);
+    final shown = t.getSize(find.byType(PageImage));
+    expect(shown.width, shown.height * 2);
+    await type(t, 'x'); // the cursor went below it
+    expect(blocks().last.$2, 'x');
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(kinds(), [KindType.text]);
+
+    // While drawing, below everything.
+    await tool(t, 'Trazo sólido');
+    await press(t, LogicalKeyboardKey.keyV, meta: true);
+    await imported(t);
+    expect(stored('a').boxes.length, 2);
+    expect(stored('a').boxes.last.y, greaterThan(0));
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+
+    // On an empty spot, a box; on a box, at its end.
+    await drop(t, [pdf.path], const Offset(600, 400));
+    expect(kinds(), [KindType.text, KindType.image, KindType.image]);
+    expect(stored('a').boxes.length, 2);
+    await drop(t, [image.path], t.getCenter(find.text('hola')));
+    expect([for (final b in stored('a').blocks) b.box], [0, 0, 1, 1]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(kinds(), [KindType.text]);
+
+    // The good ones go in, and the bad one is told.
+    final bad = File('${dir.path}/mala.png')..writeAsStringSync('no');
+    await drop(t, [bad.path, image.path], const Offset(600, 400));
+    expect(kinds(), [KindType.text, KindType.image]);
+    expect(find.textContaining('mala.png'), findsOneWidget);
+  }, variant: onMac);
+
+  testWidgets('strokes over images scale with their box', (t) async {
+    await open(t, [(Kind.text, '')]);
+    final pdf = File('${dir.path}/doc.pdf')..writeAsStringSync('%PDF-1.4');
+    await drop(t, [pdf.path], t.getCenter(find.byType(EditableText).last));
+    Rect last() => t.getRect(find.byType(PageImage).last);
+    final before = last();
+    await tool(t, 'Trazo sólido');
+    await draw(t, before.topLeft, before.bottomRight);
+    final start = stored('a').strokes.single.points.first;
+    await tool(t, 'Escribir texto');
+    final box = stored('a').boxes.single;
+    final area = t.getRect(find.byKey(ValueKey(box.id)));
+    await draw(t, area.topRight + const Offset(-4, 60), area.topRight + const Offset(-204, 60));
+    expect(stored('a').boxes.single.w, box.w - 200);
+    // Still from corner to corner of the second page.
+    final ink = stored('a').strokes.single.bounds;
+    expect(ink.width, moreOrLessEquals(last().width, epsilon: 0.2));
+    expect(ink.height, moreOrLessEquals(last().height, epsilon: 0.2));
+    expect((ink.topLeft - start - (last().topLeft - before.topLeft)).distance, lessThan(0.2));
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').boxes.single, box);
+  }, variant: onMac);
+
+  testWidgets('images far from the visible part are not loaded', (t) async {
+    await open(t, [(Kind.text, ''), for (var i = 0; i < 12; i++) (Kind.image('$i.png', 1), '')]);
+    await t.pump();
+    final loaded = find.byType(Image).evaluate().length;
+    expect(loaded, inInclusiveRange(1, 6));
+    expect(find.byType(PageImage), findsNWidgets(12));
   }, variant: onMac);
 
   testWidgets('tool and color stay when changing page; the bar undoes', (t) async {

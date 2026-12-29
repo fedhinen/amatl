@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'images.dart' show pastedFiles;
 import 'model.dart';
 import 'theme.dart' as theme;
 import 'widgets.dart';
@@ -200,6 +201,9 @@ class BlockField extends StatelessWidget {
   /// Pasted text split into lines (the selection is already deleted).
   final void Function(List<String> lines) onPaste;
 
+  /// Paths of the images and PDFs pasted.
+  final void Function(List<String> paths) onFiles;
+
   BlockField({
     required this.field,
     required this.style,
@@ -209,6 +213,7 @@ class BlockField extends StatelessWidget {
     required this.onChanged,
     required this.onKey,
     required this.onPaste,
+    required this.onFiles,
   }) : super(key: field.key);
 
   LinkController get _c => field.controller;
@@ -232,6 +237,8 @@ class BlockField extends StatelessWidget {
   }
 
   Future<void> _paste() async {
+    final files = await pastedFiles();
+    if (files.isNotEmpty) return onFiles(files);
     final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
     if (text == null || field.key.currentContext == null) return;
     // Always via the editor, so even a single pasted markdown line can become a block.

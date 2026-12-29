@@ -559,6 +559,86 @@ void main() {
     expect(stored('a').strokes.length, 3);
   }, variant: onMac);
 
+  testWidgets('holding the pen still corrects the stroke; undo gives it back', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    await tool(t, 'Trazo punteado');
+    Future<TestGesture> wobbly(double y) async {
+      final pen = await t.startGesture(Offset(600, y), kind: PointerDeviceKind.stylus);
+      for (final (dx, dy) in const [(50.0, 4.0), (100.0, -3.0), (150.0, 4.0), (200.0, 2.0)]) {
+        await pen.moveTo(Offset(600 + dx, y + dy));
+      }
+      return pen;
+    }
+
+    final quick = await wobbly(300);
+    await t.pump(const Duration(milliseconds: 400));
+    await quick.up();
+    await t.pump(const Duration(seconds: 1));
+    expect(stored('a').strokes.single.points.length, 5);
+
+    final held = await wobbly(400);
+    await t.pump(const Duration(milliseconds: 300));
+    await held.moveBy(const Offset(2, 1)); // a shaky hand
+    await t.pump(const Duration(milliseconds: 300));
+    await held.moveBy(const Offset(60, 60)); // already done
+    await held.up();
+    await t.pump();
+    final fixed = stored('a').strokes.last;
+    expect((fixed.points.length, fixed.sharp, fixed.dotted), (2, true, true));
+    expect(fixed.points[0].dy, fixed.points[1].dy);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect([for (final s in stored('a').strokes) s.points.length], [5, 6]);
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(stored('a').strokes.length, 1);
+  }, variant: onMac);
+
+  testWidgets('figures are made by dragging or tapping, then moved and resized', (t) async {
+    await open(t, [(Kind.text, 'hola')]);
+    Rect last() => stored('a').strokes.last.bounds;
+    await tool(t, 'Figuras');
+    await tool(t, 'Triángulo');
+    await tool(t, 'Verde');
+    await draw(t, const Offset(600, 300), const Offset(700, 380));
+    expect((stored('a').strokes.single.color, last().size), (6, const Size(100, 80)));
+    final made = last();
+
+    // Selected already: its corner resizes, its inside moves, each with its undo.
+    await draw(t, const Offset(702, 381), const Offset(752, 401));
+    expect(last(), made.topLeft & const Size(150, 100));
+    await draw(t, const Offset(675, 360), const Offset(685, 380));
+    expect(last(), made.topLeft + const Offset(10, 20) & const Size(150, 100));
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(last(), made.topLeft & const Size(150, 100));
+    await press(t, LogicalKeyboardKey.keyZ, meta: true);
+    expect(last(), made);
+    await draw(t, const Offset(650, 350), const Offset(660, 350)); // no longer selected: only its outline
+    expect(last(), made);
+    await draw(t, const Offset(650, 380), const Offset(660, 380));
+    expect(last(), made.shift(const Offset(10, 0)));
+
+    await tool(t, 'Figuras');
+    await tool(t, 'Elipse');
+    await t.tapAt(const Offset(800, 300), kind: PointerDeviceKind.mouse);
+    await t.pump();
+    expect(last().size, const Size(120, 120));
+    await tool(t, 'Figuras');
+    await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await draw(t, const Offset(800, 500), const Offset(860, 520));
+    await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    expect(last().size, const Size(60, 60));
+
+    // Freehand too, and the stylus still draws over the text.
+    await tool(t, 'Escribir texto');
+    await draw(t, const Offset(600, 600), const Offset(700, 640), PointerDeviceKind.stylus);
+    expect((stored('a').strokes.last.sharp, stored('a').strokes.last.points.length), (false, 3));
+    await tool(t, 'Seleccionar');
+    await t.tapAt(const Offset(650, 620), kind: PointerDeviceKind.mouse);
+    await t.pump();
+    await draw(t, const Offset(700, 640), const Offset(720, 680));
+    expect(last().size, const Size(120, 80));
+    expect(t.takeException(), null);
+  }, variant: onMac);
+
   testWidgets('a box takes along the strokes centered on it, in one undo', (t) async {
     await open(t, [(Kind.text, 'hola')]);
     await tool(t, 'Trazo sólido');

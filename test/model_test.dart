@@ -1,3 +1,5 @@
+import 'dart:ui';
+
 import 'dart:convert';
 import 'dart:io';
 
@@ -358,5 +360,32 @@ void main() {
     expect(s.touches(const Offset(-20, 0), 8), false);
     final dot = Stroke(0, const [Offset(5, 5)]);
     expect((dot.touches(const Offset(5, 12), 8), dot.touches(const Offset(5, 14), 8)), (true, false));
+  });
+
+  test('figures: round trip, bad values, nothing extra for freehand', () {
+    final json = Stroke(1, const [Offset(0, 0), Offset(9, 0)], sharp: true, arrows: 2).toJson();
+    final back = Stroke.fromJson(json)!;
+    expect((back.sharp, back.arrows), (true, 2));
+    final bad = Stroke.fromJson({...json, 'sharp': 1, 'arrows': 'x'})!;
+    expect((bad.sharp, bad.arrows), (false, 0));
+    expect(Stroke(1, const [Offset.zero]).toJson().keys, ['color', 'dotted', 'points']);
+  });
+
+  test('strokes are resized from a corner or an end', () {
+    final s = Stroke(1, const [Offset(10, 10), Offset(30, 10), Offset(30, 50)], sharp: true, dotted: true);
+    final big = s.resize(2, const Offset(50, 90));
+    expect(big.points, const [Offset(10, 10), Offset(50, 10), Offset(50, 90)]);
+    expect((big.color, big.sharp, big.dotted), (1, true, true));
+    expect(s.resize(2, const Offset(-10, 50)).points, const [Offset(10, 10), Offset(-10, 10), Offset(-10, 50)]);
+    expect(s.resize(2, const Offset(50, 50), proportional: true).bounds, const Rect.fromLTRB(10, 10, 50, 90));
+    expect(s.resize(2, const Offset(10, 10)).bounds.size, const Size(8, 8)); // never flat
+
+    final flat = Stroke(1, const [Offset(0, 5), Offset(10, 5), Offset(20, 5)]);
+    expect(flat.resize(1, const Offset(40, 30)).points, const [Offset(0, 5), Offset(20, 5), Offset(40, 5)]);
+    expect(flat.resize(1, const Offset(40, 30), proportional: true).points.last, const Offset(40, 5));
+
+    final line = Stroke(1, const [Offset(0, 0), Offset(10, 0)], arrows: 1);
+    expect(line.resize(1, const Offset(3, 9)).points, const [Offset(0, 0), Offset(3, 9)]);
+    expect(Stroke(1, const [Offset(5, 5)]).handles, isEmpty);
   });
 }

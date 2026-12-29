@@ -1,12 +1,15 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderStack;
+import 'package:flutter/services.dart' show HardwareKeyboard;
 import 'package:material_ui/material_ui.dart';
 
 import 'block_field.dart';
 import 'ink.dart';
 import 'model.dart';
+import 'shapes.dart';
 import 'theme.dart' as theme;
 import 'widgets.dart';
 
@@ -29,8 +32,17 @@ const _strip = 12.0;
 const _edge = 8.0;
 const _boxWidth = 360.0;
 
-/// How close to a stroke the eraser takes it.
+/// How close to a stroke the eraser or the selection takes it, and to a handle.
 const _eraser = 8.0;
+const _handle = 12.0;
+
+/// Holding the pen this long within this distance corrects the stroke.
+const _holdTime = Duration(milliseconds: 500);
+const _holdSlop = 4.0;
+
+/// Shorter drags than this make a figure of the default size.
+const _tapSize = 8.0;
+const _shapeSize = 120.0;
 
 /// Table spacing, shared with the drag handle so it centers on the header row.
 const _tablePy = 6.0;
@@ -241,6 +253,20 @@ class NoteEditorState extends State<NoteEditor> {
   /// Last point of the drawing or erasing under way, if any.
   Offset? _penAt;
 
+  /// Where the drawing under way started.
+  Offset _penFrom = Offset.zero;
+
+  /// Runs while the pen rests at `_restAt`, to correct the stroke.
+  Timer? _hold;
+  Offset _restAt = Offset.zero;
+
+  /// The stroke chosen with [Tool.select], if it is still on the page.
+  Stroke? get _selected => note.strokes.contains(_chosen) ? _chosen : null;
+  Stroke? _chosen;
+
+  /// While the selection is dragged: how it was, and the handle held, or null to move it.
+  (Stroke, int?)? _grab;
+
   /// The area box and stroke positions are relative to.
   final _boxesKey = GlobalKey();
   final _horizontal = ScrollController();
@@ -258,6 +284,7 @@ class NoteEditorState extends State<NoteEditor> {
     for (final f in _fields.values) {
       f.dispose();
     }
+    _hold?.cancel();
     _ink.dispose();
     _horizontal.dispose();
     _vertical.dispose();
@@ -693,8 +720,9 @@ class NoteEditorState extends State<NoteEditor> {
 
   void _setTool(Tool tool) => setState(() {
         _pen.tool = tool;
+        _chosen = null;
         if (tool == Tool.text) return;
-        if (tool != Tool.eraser) _pen.stroke = tool;
+        if (tool == Tool.solid || tool == Tool.dotted) _pen.stroke = tool;
         // A scope has nothing to release: it would pass the focus above the app's shortcuts, killing ⌘Z.
         if (FocusManager.instance.primaryFocus case final f? when f is! FocusScopeNode) f.unfocus();
         _slash = null;
@@ -705,15 +733,19 @@ class NoteEditorState extends State<NoteEditor> {
   void _penDown(PointerDownEvent e) {
     if (!_pens.contains(e.kind) || e.buttons & kPrimaryButton == 0) return;
     if (_pen.tool == Tool.text) _setTool(_pen.stroke);
-    final p = _penAt = _toCanvas(e.position);
+    final p = _penAt = _penFrom = _toCanvas(e.position);
     // Ends any scrolling under way.
     for (final c in [_horizontal, _vertical]) {
       c.jumpTo(c.offset);
     }
-    if (_pen.tool == Tool.eraser) {
-      _erase(p, p);
-    } else {
-      _ink.value = Stroke(_pen.color, [p], dotted: _pen.tool == Tool.dotted);
+    switch (_pen.tool) {
+      case Tool.eraser:
+        _erase(p, p);
+      case Tool.select:
+        _select(p);
+      default:
+        _ink.value = Stroke(_pen.color, [p], dotted: _pen.stroke == Tool.dotted);
+        if (_pen.tool != Tool.shape) _rest(p);
     }
   }
 
@@ -723,21 +755,101 @@ class NoteEditorState extends State<NoteEditor> {
     final p = _toCanvas(e.position);
     if ((p - from).distance < 2) return;
     _penAt = p;
-    if (_ink.value case final s?) {
-      _ink.value = Stroke(s.color, [...s.points, p], dotted: s.dotted);
-    } else {
-      _erase(from, p);
+    switch (_pen.tool) {
+      case Tool.eraser:
+        _erase(from, p);
+      case Tool.select:
+        _dragSelected(p);
+      case Tool.shape:
+        _ink.value = _shapeTo(p);
+      default:
+        if (_ink.value case final s?) {
+          _ink.value = s.withPoints([...s.points, p]);
+          if ((p - _restAt).distance > _holdSlop) _rest(p);
+        }
     }
   }
 
   void _penUp(PointerEvent e) {
-    if (_penAt == null || !_pens.contains(e.kind)) return;
+    final at = _penAt;
+    if (at == null || !_pens.contains(e.kind)) return;
+    _hold?.cancel();
     _penAt = null;
+    _grab = null;
     if (_ink.value case final s?) {
-      note.strokes = [...note.strokes, s];
       _ink.value = null;
+      if (_pen.tool == Tool.shape) {
+        final by = Offset(_shapeSize, _pen.shape.isLine ? 0 : _shapeSize);
+        final shape = _shapeTo((at - _penFrom).distance < _tapSize ? _penFrom + by : at);
+        note.strokes = [...note.strokes, shape];
+        // Ready to adjust.
+        _setTool(Tool.select);
+        _chosen = shape;
+      } else {
+        note.strokes = [...note.strokes, s];
+      }
     }
     _changed();
+  }
+
+  void _rest(Offset p) {
+    _restAt = p;
+    _hold?.cancel();
+    _hold = Timer(_holdTime, _correct);
+  }
+
+  /// The pen was held still: end the stroke as the figure it resembles, if any. Two edits, so that
+  /// undoing gives back the one drawn.
+  void _correct() {
+    final drawn = _ink.value;
+    final tidied = drawn == null ? null : tidy(drawn);
+    if (tidied == null) return;
+    _penAt = null;
+    _ink.value = null;
+    final before = note.strokes;
+    note.strokes = [...before, drawn!];
+    _changed();
+    note.strokes = [...before, tidied];
+    _changed();
+  }
+
+  /// The chosen figure from where the pen went down to `p`; regular with Shift.
+  Stroke _shapeTo(Offset p) {
+    var by = p - _penFrom;
+    if (!_pen.shape.isLine && HardwareKeyboard.instance.isShiftPressed) {
+      final side = max(by.dx.abs(), by.dy.abs());
+      by = Offset(by.dx < 0 ? -side : side, by.dy < 0 ? -side : side);
+    }
+    return _pen.shape.stroke(_pen.color, _penFrom, _penFrom + by, dotted: _pen.stroke == Tool.dotted);
+  }
+
+  /// Take what is at `p`: a handle of the selection, the topmost stroke, or the inside of the selection.
+  void _select(Offset p) => setState(() {
+        final now = _selected;
+        // Shorter on small strokes, to leave room to move them.
+        final reach = now == null ? 0.0 : (now.bounds.longestSide / 4).clamp(4.0, _handle);
+        final handle = now?.handles.indexWhere((h) => (h - p).distance <= reach) ?? -1;
+        if (handle >= 0) {
+          _grab = (now!, handle);
+          return;
+        }
+        _chosen = note.strokes.where((s) => s.touches(p, _eraser)).lastOrNull ??
+            (now != null && now.bounds.contains(p) ? now : null);
+        _grab = _chosen == null ? null : (_chosen!, null);
+      });
+
+  void _dragSelected(Offset p) {
+    final (grab, now) = (_grab, _selected);
+    if (grab == null || now == null) return;
+    final (start, handle) = grab;
+    final by = p - _penFrom;
+    final next = handle == null
+        ? start.shift(by)
+        : start.resize(handle, start.handles[handle] + by, proportional: HardwareKeyboard.instance.isShiftPressed);
+    setState(() {
+      note.strokes = [for (final s in note.strokes) s == now ? next : s];
+      _chosen = next;
+    });
   }
 
   /// Remove the strokes touched on the way from `a` to `b`; the whole pass is one edit.
@@ -1234,6 +1346,8 @@ class NoteEditorState extends State<NoteEditor> {
                 for (final b in note.boxes) _box(b, visible),
                 _paper(note.strokes, ink),
                 ValueListenableBuilder(valueListenable: _ink, builder: (_, s, _) => _paper([?s])),
+                if (_selected case final s?)
+                  IgnorePointer(child: RepaintBoundary(child: CustomPaint(painter: SelectionPainter(s)))),
               ]),
               if (widget.incoming.isNotEmpty) SizedBox(width: Box.first.w, child: _incoming()),
             ]),
@@ -1244,7 +1358,12 @@ class NoteEditorState extends State<NoteEditor> {
     return Stack(fit: StackFit.passthrough, children: [
       page,
       // While drawing, nothing under it reacts.
-      if (_pen.tool != Tool.text) const Positioned.fill(child: MouseRegion(cursor: SystemMouseCursors.precise)),
+      if (_pen.tool != Tool.text)
+        Positioned.fill(
+          child: MouseRegion(
+            cursor: _pen.tool == Tool.select ? SystemMouseCursors.basic : SystemMouseCursors.precise,
+          ),
+        ),
     ]);
   }
 
@@ -1262,8 +1381,10 @@ class NoteEditorState extends State<NoteEditor> {
               clipBehavior: Clip.none,
               child: InkBar(
                 tool: _pen.tool,
+                shape: _pen.shape,
                 color: _pen.color,
                 onTool: _setTool,
+                onShape: (s) => setState(() => _pen.shape = s),
                 onColor: (c) => setState(() => _pen.color = c),
                 onUndo: _undo.isEmpty ? null : undo,
                 onRedo: _redo.isEmpty ? null : redo,

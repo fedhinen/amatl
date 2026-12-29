@@ -1,3 +1,4 @@
+import 'dart:math';
 import 'dart:ui' show Offset, Path, Rect, Size;
 
 import 'package:flutter/foundation.dart';
@@ -349,20 +350,65 @@ class Bloc {
       };
 }
 
-/// A freehand line on the page. Compared by identity: copies of a note share their strokes.
+/// Distance from `p` to the segment from `a` to `b`.
+double segmentDistance(Offset p, Offset a, Offset b) {
+  final (ab, ap) = (b - a, p - a);
+  final t = ab == Offset.zero ? 0.0 : ((ap.dx * ab.dx + ap.dy * ab.dy) / ab.distanceSquared).clamp(0.0, 1.0);
+  return (ap - ab * t).distance;
+}
+
+/// A freehand line or a figure on the page. Compared by identity: copies of a note share their strokes.
 class Stroke {
   /// Index in `theme.tags`.
   final int color;
   final bool dotted;
 
+  /// Straight between its points; freehand ones are curves.
+  final bool sharp;
+
+  /// Arrowheads: 0 none, 1 at the end, 2 at both ends.
+  final int arrows;
+
   /// From the canvas origin, like boxes, but may be negative (over the title). At least one.
   final List<Offset> points;
-  Stroke(this.color, this.points, {this.dotted = false});
+  Stroke(this.color, this.points, {this.dotted = false, this.sharp = false, this.arrows = 0});
 
   late final Rect bounds = points.fold(
       points.first & Size.zero, (r, p) => r.expandToInclude(p & Size.zero));
 
-  Stroke shift(Offset by) => Stroke(color, [for (final p in points) p + by], dotted: dotted);
+  /// The same pen over other points.
+  Stroke withPoints(List<Offset> points) => Stroke(color, points, dotted: dotted, sharp: sharp, arrows: arrows);
+
+  Stroke shift(Offset by) => withPoints([for (final p in points) p + by]);
+
+  /// Where it is resized from: the ends of a line, or the corners, clockwise.
+  late final List<Offset> handles = switch (points.length) {
+    1 => const [],
+    2 => points,
+    _ => [bounds.topLeft, bounds.topRight, bounds.bottomRight, bounds.bottomLeft],
+  };
+
+  static const _minSize = 8.0;
+
+  /// With handle `i` at `to`: moves that end, or scales from the opposite corner, past which it flips.
+  Stroke resize(int i, Offset to, {bool proportional = false}) {
+    if (points.length == 2) return withPoints([i == 0 ? to : points[0], i == 1 ? to : points[1]]);
+    final anchor = handles[(i + 2) % 4];
+    final (old, now) = (handles[i] - anchor, to - anchor);
+    // Never flat, which could not be undone by dragging back. What already is flat stays so.
+    double scale(double old, double now) {
+      if (old == 0) return 1;
+      final size = max(now.abs(), min(old.abs(), _minSize));
+      return (now == 0 ? old : now).sign * size / old;
+    }
+
+    var (sx, sy) = (scale(old.dx, now.dx), scale(old.dy, now.dy));
+    if (proportional) {
+      final k = max(old.dx == 0 ? 0.0 : sx.abs(), old.dy == 0 ? 0.0 : sy.abs());
+      (sx, sy) = (sx.sign * k, sy.sign * k);
+    }
+    return withPoints([for (final p in points) anchor + (p - anchor).scale(sx, sy)]);
+  }
 
   /// What is painted. Kept, like the bounds and the text of the points: a page repaints and saves all its strokes at once.
   late final Path path = () {
@@ -370,11 +416,31 @@ class Stroke {
     // Curves between the midpoints, so the corners at the points don't show.
     final path = Path()..moveTo(p.first.dx, p.first.dy);
     for (var i = 1; i < p.length - 1; i++) {
+      if (sharp) {
+        path.lineTo(p[i].dx, p[i].dy);
+        continue;
+      }
       final mid = (p[i] + p[i + 1]) / 2;
       path.quadraticBezierTo(p[i].dx, p[i].dy, mid.dx, mid.dy);
     }
-    return path..lineTo(p.last.dx, p.last.dy);
+    path.lineTo(p.last.dx, p.last.dy);
+    if (p.length > 1) {
+      if (arrows > 0) _addHead(path, p[p.length - 2], p.last);
+      if (arrows > 1) _addHead(path, p[1], p.first);
+    }
+    return path;
   }();
+
+  static void _addHead(Path path, Offset from, Offset tip) {
+    if (from == tip) return;
+    final back = (from - tip).direction;
+    final size = min(12.0, (from - tip).distance / 3);
+    final (a, b) = (tip + Offset.fromDirection(back - 0.5, size), tip + Offset.fromDirection(back + 0.5, size));
+    path
+      ..moveTo(a.dx, a.dy)
+      ..lineTo(tip.dx, tip.dy)
+      ..lineTo(b.dx, b.dy);
+  }
 
   static const _dotGap = 6.0;
 
@@ -389,10 +455,7 @@ class Stroke {
     if (!bounds.inflate(radius).contains(p)) return false;
     var a = points.first;
     for (final b in points) {
-      final ab = b - a;
-      final ap = p - a;
-      final t = ab == Offset.zero ? 0.0 : ((ap.dx * ab.dx + ap.dy * ab.dy) / ab.distanceSquared).clamp(0.0, 1.0);
-      if ((ap - ab * t).distance <= radius) return true;
+      if (segmentDistance(p, a, b) <= radius) return true;
       a = b;
     }
     return false;
@@ -404,7 +467,9 @@ class Stroke {
     final n = [for (final s in (j['points'] as String).split(' ')) double.tryParse(s) ?? double.nan];
     if (n.length.isOdd || n.any((v) => !v.isFinite)) return null;
     return Stroke(_color(j['color']), [for (var i = 0; i < n.length; i += 2) Offset(n[i], n[i + 1])],
-        dotted: j['dotted'] == true);
+        dotted: j['dotted'] == true,
+        sharp: j['sharp'] == true,
+        arrows: switch (j['arrows']) { 1 => 1, 2 => 2, _ => 0 });
   }
 
   /// Points go in one string: as a list, the indented file would have a line per number.
@@ -414,6 +479,8 @@ class Stroke {
   Map<String, dynamic> toJson() => {
         'color': color,
         'dotted': dotted,
+        if (sharp) 'sharp': true,
+        if (arrows > 0) 'arrows': arrows,
         'points': _points,
       };
 }
